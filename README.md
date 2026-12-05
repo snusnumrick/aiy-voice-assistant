@@ -519,6 +519,9 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
   including its saved facts, temporary facts, and learned rules, along with the
   time context. Legacy conversation transcripts are not sent as session history.
   Microphone audio and tool results also go to Google while Live is on.
+- Live can save facts and standing instructions directly to Cubie's existing
+  memory files without speaking markup. Live transcripts join the regular
+  conversation history and are available to the existing nightly memory pass.
 - Live uses the existing registered Cubie tools and their configured providers;
   if the legacy LLM uses its built-in search, Live uses Cubie's web-search tool.
 - By default the mic sends silence while Cubie speaks, avoiding echo on the

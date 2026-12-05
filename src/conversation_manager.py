@@ -874,17 +874,8 @@ class ConversationManager:
                         logger.warning("Failed to apply LLM speaker ID %s: %s", speaker_id, e)
 
             response_text, facts = extract_facts(response_text, self.timezone)
-            if facts:
-                self.facts += facts
-                self.save_facts(self.facts)
-                logger.debug(f"Extracted facts: {facts}")
-
             response_text, rules = extract_rules(response_text)
-            self.rules += rules
-            self.save_rules(self.rules)
-
-            if rules:
-                logger.debug(f"Extracted rules: {rules}")
+            self._save_new_memories(facts, rules)
 
             for emo, t in extract_emotions(response_text, log_metadata_errors=False):
                 if emo is None:
@@ -1218,6 +1209,36 @@ class ConversationManager:
                 except Exception as e:
                     logger.warning(f"Error occurred while trying to remove {filepath}. Error: {e}")
         logger.debug(f"removed {num_removed} temp wav files")
+
+    def _save_new_memories(self, facts: list[str], rules: list[str]) -> None:
+        """Persist memory emitted by either conversation engine."""
+        if facts:
+            updated_facts = self.facts + facts
+            self.save_facts(updated_facts)
+            self.facts = updated_facts
+        if rules:
+            updated_rules = self.rules + rules
+            self.save_rules(updated_rules)
+            self.rules = updated_rules
+
+    def store_live_memory(self, text: str, *, as_rule: bool = False) -> bool:
+        """Save a structured Live memory without interpreting transcript markup."""
+        if not isinstance(text, str) or not text.strip():
+            return False
+        text = " ".join(text.split())
+        if as_rule:
+            if text not in self.rules:
+                self._save_new_memories([], [text])
+        elif not any(fact.partition(" : ")[2].strip() == text for fact in self.facts):
+            fact = get_current_date_time_for_facts(self.timezone) + " : " + text
+            self._save_new_memories([fact], [])
+        return True
+
+    def record_live_turn(self, user_text: str, assistant_text: str) -> None:
+        """Feed voice transcripts into the usual conversation and nightly memory pass."""
+        for role, text in (("user", user_text), ("assistant", assistant_text)):
+            if text := text.strip():
+                self.message_history.append({"role": role, "content": text})
 
     def add_pending_reminder_fact(self, reminder: dict) -> None:
         message = reminder.get("message")

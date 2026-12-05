@@ -52,6 +52,7 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
         output = asyncio.Event()
         input_seen = asyncio.Event()
         wire = {}
+        on_turn = Mock()
 
         async def serve(request):
             ws = web.WebSocketResponse()
@@ -70,9 +71,12 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
                 }
             )
             wire["tool"] = await ws.receive_json()
+            await ws.send_json({"serverContent": {"inputTranscription": {"text": "Bremen?"}}})
+            await ws.send_json({"serverContent": {"outputTranscription": {"text": "It's "}}})
             await ws.send_json(
                 {
                     "serverContent": {
+                        "outputTranscription": {"text": "20 degrees."},
                         "modelTurn": {
                             "parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AAE="}}]
                         },
@@ -112,7 +116,7 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
             interrupt=AsyncMock(),
             close=AsyncMock(),
         )
-        session = live.GeminiLiveSession({}, [tool], audio, "Cubie", ready)
+        session = live.GeminiLiveSession({}, [tool], audio, "Cubie", ready, on_turn=on_turn)
         task = asyncio.create_task(session.run(stop))
         try:
             await asyncio.wait_for(input_seen.wait(), 2)
@@ -125,6 +129,9 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
                 await asyncio.gather(task, return_exceptions=True)
             await runner.cleanup()
 
+        assert wire["setup"]["setup"]["inputAudioTranscription"] == {}
+        assert wire["setup"]["setup"]["outputAudioTranscription"] == {}
+        on_turn.assert_called_once_with("Bremen?", "It's 20 degrees.")
         assert wire["input"]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
         (reply,) = wire["tool"]["toolResponse"]["functionResponses"]
         assert reply == {
@@ -221,5 +228,32 @@ def test_disconnect_after_tool_dispatch_does_not_rewind_to_pre_tool_checkpoint()
         assert not session.tool_tasks
         assert session.handle is None
         tool.processor.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+def test_interruption_keeps_user_transcript_and_discards_partial_reply():
+    async def exercise():
+        async def messages():
+            for content in (
+                {"inputTranscription": {"text": "Remember the birds."}},
+                {"outputTranscription": {"text": "I think"}},
+                {"interrupted": True},
+                {"turnComplete": True},
+                {"inputTranscription": {"text": "Hello again."}},
+                {"outputTranscription": {"text": "Hello!"}, "turnComplete": True},
+            ):
+                yield SimpleNamespace(
+                    type=WSMsgType.TEXT, data=json.dumps({"serverContent": content})
+                )
+
+        audio = SimpleNamespace(interrupt=AsyncMock(), end_turn=AsyncMock())
+        on_turn = Mock()
+        session = live.GeminiLiveSession({}, [], audio, "Cubie", Mock(), on_turn=on_turn)
+        await session._receive(messages())
+        assert [call.args for call in on_turn.call_args_list] == [
+            ("Remember the birds.", ""), ("Hello again.", "Hello!")
+        ]
+        audio.interrupt.assert_awaited_once()
 
     asyncio.run(exercise())

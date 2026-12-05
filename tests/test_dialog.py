@@ -53,6 +53,8 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
         manager.conversation_manager = SimpleNamespace(
             enabled_tools=[SimpleNamespace(name="internet_search")],
             get_system_prompt=lambda: "You are Cubie.",
+            store_live_memory=Mock(),
+            record_live_turn=Mock(),
         )
 
         async def live_run(stop):
@@ -69,7 +71,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_setup_uses_current_regular_prompt_with_memories(self):
         from src.conversation_manager import ConversationManager
-        from src.gemini_live import build_setup
+        from src.gemini_live import build_setup, run_tool
 
         config = {"system_prompt": "Configured Cubie persona."}
         dialog = DialogManager.__new__(DialogManager)
@@ -106,6 +108,34 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(line, prompt)
                 if fact.startswith("Updated"):
                     self.assertNotIn("First temporary fact.", prompt)
+
+            tool_map = {tool.name: tool for tool in live_tools}
+            with (
+                patch.object(manager, "save_facts") as save_facts,
+                patch.object(manager, "save_rules") as save_rules,
+            ):
+                for call_id in ("1", "2"):
+                    result = await run_tool(
+                        {"id": call_id, "name": "cubie_remember", "args": {"text": "Loves maps."}},
+                        tool_map,
+                    )
+                    self.assertEqual(result["response"]["result"], "Saved.")
+                rule = "Use short examples."
+                result = await run_tool(
+                    {"id": "3", "name": "cubie_remember_rule", "args": {"text": rule}}, tool_map
+                )
+                self.assertEqual(result["response"]["result"], "Saved.")
+                save_facts.assert_called_once_with(manager.facts)
+                save_rules.assert_called_once_with(manager.rules)
+                self.assertIn("Loves maps.", manager.get_system_prompt())
+                self.assertIn(rule, manager.get_system_prompt())
+
+            on_turn = live.call_args.kwargs["on_turn"]
+            on_turn("We walked near the river.", "Sounds peaceful.")
+            self.assertEqual(list(manager.message_history)[-2:], [
+                {"role": "user", "content": "We walked near the river."},
+                {"role": "assistant", "content": "Sounds peaceful."},
+            ])
 
     def make_provider(self, provider="elevenlabs", model="eleven_multilingual_v2"):
         if provider == "yandex":
