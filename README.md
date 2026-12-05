@@ -504,7 +504,8 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
 ```json
 {
   "gemini_live_enabled": true,
-  "gemini_live_voice": "Charon"
+  "gemini_live_voice": "Charon",
+  "gemini_live_thinking_level": "medium"
 }
 ```
 
@@ -515,6 +516,11 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
 - Set `gemini_live_voice` to another Gemini Live preset if desired. Model
   defaults to `gemini-4-live`; the key is read from `GEMINI_LIVE_API_KEY` or,
   if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
+- Gemini 4 Live defaults to `medium` reasoning. With `low`, `medium`, or
+  `high`, Cubie suppresses intermediate spoken updates and plays only the final
+  reply; that trades a longer wait for a more considered answer. Set `minimal`
+  to return to the fast streaming reply mode. This setting does not affect
+  push-to-talk or alternate Live models.
 - Each new Live session sends Cubie's regular system prompt to Google,
   including its saved facts, temporary facts, and learned rules, along with the
   time context, without the text-to-speech engine's markup and filler

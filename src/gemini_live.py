@@ -15,11 +15,24 @@ ENDPOINT = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 PARAM_TYPES = {"string", "number", "integer", "boolean", "object", "array"}
+THINKING_LEVELS = {"MINIMAL", "LOW", "MEDIUM", "HIGH"}
+
+
+def thinking_level(config):
+    # Other Live models have different thinking schemas; preserve their setup.
+    model = config.get("gemini_live_model", "gemini-4-live").removeprefix("models/")
+    if model != "gemini-4-live":
+        return "MINIMAL"
+    level = str(config.get("gemini_live_thinking_level", "MEDIUM")).strip().upper()
+    if level not in THINKING_LEVELS:
+        raise ValueError("gemini_live_thinking_level must be minimal, low, medium, or high")
+    return level
 
 
 def build_setup(config, tools, instructions, resume_handle=None):
     model = config.get("gemini_live_model", "gemini-4-live").removeprefix("models/")
     voice = config.get("gemini_live_voice", "Charon")
+    level = thinking_level(config)
     declarations = []
     for tool in tools:
         properties = {}
@@ -57,6 +70,10 @@ def build_setup(config, tools, instructions, resume_handle=None):
         "contextWindowCompression": {"slidingWindow": {}},
         "sessionResumption": {"handle": resume_handle} if resume_handle else {},
     }
+    if level != "MINIMAL":
+        setup["generationConfig"]["thinkingConfig"] = {"thinkingLevel": level}
+        for declaration in declarations:
+            declaration["behavior"] = "NON_BLOCKING"
     if declarations:
         setup["tools"] = [{"functionDeclarations": declarations}]
     return {"setup": setup}
@@ -207,6 +224,9 @@ class GeminiLiveSession:
         self.on_turn = on_turn
         self.user_transcript = []
         self.assistant_transcript = []
+        self.background_thinking = thinking_level(config) != "MINIMAL"
+        self.pending_audio = bytearray()
+        self.playback_task = None
         self.handle = None
         self.tool_tasks = {}
         self.tool_results = {}
@@ -245,8 +265,26 @@ class GeminiLiveSession:
         if self.on_turn and (user_text.strip() or assistant_text.strip()):
             self.on_turn(user_text, assistant_text)
 
+    async def _stop_playback(self):
+        if self.playback_task is not None:
+            self.playback_task.cancel()
+            await asyncio.gather(self.playback_task, return_exceptions=True)
+            self.playback_task = None
+        await self.audio.interrupt()
+
+    async def _play_final_audio(self, pcm):
+        try:
+            await self.audio.play(pcm)
+            await self.audio.end_turn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Gemini Live playback failed (%s)", type(exc).__name__)
+            await self.audio.interrupt()
+
     async def _receive(self, ws):
         go_away = False
+        thinking_in_progress = False
         async for message in ws:
             if message.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                 continue
@@ -282,6 +320,9 @@ class GeminiLiveSession:
 
                     task.add_done_callback(finished)
             server = event.get("serverContent", {})
+            status = server.get("interactionStatus")
+            if status in ("IN_PROGRESS", "IDLE"):
+                thinking_in_progress = self.background_thinking and status == "IN_PROGRESS"
             for field, buffer in (
                 ("inputTranscription", self.user_transcript),
                 ("outputTranscription", self.assistant_transcript),
@@ -294,15 +335,38 @@ class GeminiLiveSession:
                 # Google sends turnComplete after interrupted. Keep user speech
                 # for history, but not an assistant reply that was cut off.
                 self.assistant_transcript.clear()
-                await self.audio.interrupt()
+                self.pending_audio.clear()
+                await self._stop_playback()
             for part in (() if interrupted else server.get("modelTurn", {}).get("parts", [])):
+                if part.get("thought"):
+                    continue
                 audio = part.get("inlineData", {})
                 if audio.get("mimeType", "").startswith("audio/pcm") and audio.get("data"):
-                    await self.audio.play(base64.b64decode(audio["data"], validate=True))
+                    pcm = base64.b64decode(audio["data"], validate=True)
+                    if self.background_thinking:
+                        self.pending_audio.extend(pcm)
+                    else:
+                        await self.audio.play(pcm)
             if server.get("turnComplete"):
-                self._record_turn(interrupted=interrupted)
-                await self.audio.end_turn()
-            if go_away and self.handle and not self.tool_tasks:
+                if thinking_in_progress:
+                    # A completed speech segment can be only a progress update.
+                    # Keep the caller's words for the eventual final turn.
+                    self.pending_audio.clear()
+                    self.assistant_transcript.clear()
+                else:
+                    self._record_turn(interrupted=interrupted)
+                    if self.background_thinking:
+                        if self.pending_audio:
+                            if self.playback_task is not None and not self.playback_task.done():
+                                await self._stop_playback()
+                            self.playback_task = asyncio.create_task(
+                                self._play_final_audio(bytes(self.pending_audio))
+                            )
+                        self.pending_audio.clear()
+                    else:
+                        await self.audio.end_turn()
+            if (go_away and self.handle and not self.tool_tasks and not self.pending_audio
+                    and not thinking_in_progress):
                 return
         if self.tool_tasks:
             # A side-effecting call may have executed but not returned. Never replay it.
@@ -354,8 +418,11 @@ class GeminiLiveSession:
                         sending.cancel()
                         receiving.cancel()
                         await asyncio.gather(sending, receiving, return_exceptions=True)
-                    await self.audio.interrupt()
+                    if not self.background_thinking:
+                        await self.audio.interrupt()
                     if self.handle is None:
+                        if self.playback_task is not None:
+                            await self.playback_task
                         return
 
         async with aiohttp.ClientSession(
@@ -377,5 +444,8 @@ class GeminiLiveSession:
                 for task in calls:
                     task.cancel()
                 await asyncio.gather(*calls, return_exceptions=True)
+                if self.playback_task is not None:
+                    self.playback_task.cancel()
+                    await asyncio.gather(self.playback_task, return_exceptions=True)
                 self._record_turn(interrupted=True)
                 await self.audio.close()

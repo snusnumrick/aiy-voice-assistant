@@ -33,8 +33,30 @@ def test_setup_default_and_configured_voice_and_shared_tool():
     assert voice(setup) == "Kore"
     assert setup["setup"]["sessionResumption"]["handle"] == "resume"
     (declared,) = setup["setup"]["tools"][0]["functionDeclarations"]
+    assert setup["setup"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM"}
+    assert declared["behavior"] == "NON_BLOCKING"
     assert declared["name"] == tool.name
     assert declared["parameters"]["required"] == ["place"]
+
+
+@pytest.mark.parametrize(("config", "expected"), [
+    ({"gemini_live_thinking_level": " low "}, "LOW"),
+    ({"gemini_live_thinking_level": "high"}, "HIGH"),
+    ({"gemini_live_thinking_level": "minimal"}, None),
+    ({"gemini_live_model": "gemini-2.5-flash-native-audio-preview"}, None),
+])
+def test_thinking_config_changes_only_supported_model_and_tool_behavior(config, expected):
+    setup = live.build_setup(config, [example_tool()], "Cubie")["setup"]
+    assert setup["generationConfig"].get("thinkingConfig") == (
+        {"thinkingLevel": expected} if expected else None
+    )
+    tool = setup["tools"][0]["functionDeclarations"][0]
+    assert tool.get("behavior") == ("NON_BLOCKING" if expected else None)
+
+
+def test_invalid_thinking_level_fails_before_connection():
+    with pytest.raises(ValueError, match="gemini_live_thinking_level"):
+        live.build_setup({"gemini_live_thinking_level": "extra"}, [], "Cubie")
 
 
 def test_invalid_tool_arguments_are_not_dispatched():
@@ -44,7 +66,8 @@ def test_invalid_tool_arguments_are_not_dispatched():
     tool.processor.assert_not_called()
 
 
-def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
+@pytest.mark.parametrize("level", ["minimal", "medium"])
+def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch, level):
     async def exercise():
         tool = example_tool()
         stop = asyncio.Event()
@@ -61,6 +84,17 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
             await ws.send_json({"setupComplete": {}})
             wire["input"] = await ws.receive_json()
             input_seen.set()
+            if level == "medium":
+                await ws.send_json({"serverContent": {
+                    "inputTranscription": {"text": "Bremen?"},
+                    "outputTranscription": {"text": "Let me check."},
+                    "modelTurn": {
+                        "parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AgM="}}]
+                    },
+                }})
+                await ws.send_json({"serverContent": {
+                    "turnComplete": True, "interactionStatus": "IN_PROGRESS"
+                }})
             await ws.send_json(
                 {
                     "toolCall": {
@@ -71,7 +105,10 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
                 }
             )
             wire["tool"] = await ws.receive_json()
-            await ws.send_json({"serverContent": {"inputTranscription": {"text": "Bremen?"}}})
+            if level == "minimal":
+                await ws.send_json({"serverContent": {
+                    "inputTranscription": {"text": "Bremen?"}
+                }})
             await ws.send_json({"serverContent": {"outputTranscription": {"text": "It's "}}})
             await ws.send_json(
                 {
@@ -81,6 +118,7 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
                             "parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AAE="}}]
                         },
                         "turnComplete": True,
+                        "interactionStatus": "IDLE",
                     }
                 }
             )
@@ -116,7 +154,9 @@ def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
             interrupt=AsyncMock(),
             close=AsyncMock(),
         )
-        session = live.GeminiLiveSession({}, [tool], audio, "Cubie", ready, on_turn=on_turn)
+        session = live.GeminiLiveSession(
+            {"gemini_live_thinking_level": level}, [tool], audio, "Cubie", ready, on_turn=on_turn
+        )
         task = asyncio.create_task(session.run(stop))
         try:
             await asyncio.wait_for(input_seen.wait(), 2)
@@ -186,7 +226,9 @@ def test_go_away_waits_for_safe_checkpoint(events_after_notice, expected):
                 yield SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(event))
 
         audio = SimpleNamespace(end_turn=AsyncMock())
-        session = live.GeminiLiveSession({}, [], audio, "Cubie", Mock())
+        session = live.GeminiLiveSession(
+            {"gemini_live_thinking_level": "minimal"}, [], audio, "Cubie", Mock()
+        )
         await session._receive(messages())
         assert session.handle == expected
         assert consumed == events
@@ -255,5 +297,43 @@ def test_interruption_keeps_user_transcript_and_discards_partial_reply():
             ("Remember the birds.", ""), ("Hello again.", "Hello!")
         ]
         audio.interrupt.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+def test_thinking_playback_can_be_interrupted_while_audio_write_is_waiting():
+    async def exercise():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def play(_):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        async def messages():
+            for content in (
+                {
+                    "modelTurn": {
+                        "parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AAE="}}]
+                    },
+                    "turnComplete": True,
+                    "interactionStatus": "IDLE",
+                },
+                {"interrupted": True},
+            ):
+                yield SimpleNamespace(
+                    type=WSMsgType.TEXT, data=json.dumps({"serverContent": content})
+                )
+                await started.wait()
+
+        audio = SimpleNamespace(play=play, interrupt=AsyncMock(), end_turn=AsyncMock())
+        session = live.GeminiLiveSession({}, [], audio, "Cubie", Mock())
+        await asyncio.wait_for(session._receive(messages()), 1)
+        assert cancelled.is_set()
+        audio.interrupt.assert_awaited_once()
+        audio.end_turn.assert_not_awaited()
 
     asyncio.run(exercise())
