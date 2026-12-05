@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
+from types import SimpleNamespace
 
 # Import and use the custom mock_aiy
 from mock_aiy import mock_aiy
@@ -42,6 +43,31 @@ from src.tts_engine import ElevenLabsTTSEngine, Language, Tone, TTSEngine, Yande
 
 
 class TestDialogModule(unittest.IsolatedAsyncioTestCase):
+    async def test_live_click_turns_off_led_and_restores_button(self):
+        manager = DialogManager.__new__(DialogManager)
+        manager.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        manager.leds = Mock()
+        manager.config = {}
+        manager.response_player = Mock()
+        manager.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+        manager.conversation_manager = SimpleNamespace(
+            enabled_tools=[SimpleNamespace(name="internet_search")],
+            default_system_prompt="You are Cubie.",
+            _build_hard_rules=lambda: "",
+        )
+
+        async def live_run(stop):
+            self.assertTrue(callable(manager.button.when_pressed))
+            manager.button.when_pressed()
+            await asyncio.wait_for(stop.wait(), 0.5)
+
+        with patch("src.dialog.GeminiLiveSession") as live:
+            live.return_value.run = live_run
+            await manager.run_gemini_live()
+
+        self.assertIsNone(manager.button.when_pressed)
+        manager.leds.update.assert_called_once()
+
     def make_provider(self, provider="elevenlabs", model="eleven_multilingual_v2"):
         if provider == "yandex":
             engine = YandexTTSEngine.__new__(YandexTTSEngine)

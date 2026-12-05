@@ -1,0 +1,308 @@
+"""Optional Gemini Live session for the AIY Voice Kit."""
+
+import asyncio
+import base64
+import json
+import logging
+import os
+from urllib.parse import urlencode
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+ENDPOINT = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+PARAM_TYPES = {"string", "number", "integer", "boolean", "object", "array"}
+
+
+def build_setup(config, tools, instructions, resume_handle=None):
+    model = config.get("gemini_live_model", "gemini-4-live").removeprefix("models/")
+    voice = config.get("gemini_live_voice", "Charon")
+    declarations = []
+    for tool in tools:
+        properties = {}
+        for p in tool.parameters:
+            kind = p.type.lower()
+            prop = {"type": kind if kind in PARAM_TYPES else "string", "description": p.description}
+            if kind == "array":
+                prop["items"] = {"type": "string"}
+            properties[p.name] = prop
+        declarations.append(
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": tool.required,
+                },
+            }
+        )
+    setup = {
+        "model": "models/" + model,
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}},
+            },
+        },
+        "systemInstruction": {"parts": [{"text": instructions}]},
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {"disabled": False, "silenceDurationMs": 650},
+        },
+        "contextWindowCompression": {"slidingWindow": {}},
+        "sessionResumption": {"handle": resume_handle} if resume_handle else {},
+    }
+    if declarations:
+        setup["tools"] = [{"functionDeclarations": declarations}]
+    return {"setup": setup}
+
+
+async def run_tool(call, tools):
+    name = call.get("name", "")
+    result = {"error": "Invalid arguments or unknown tool"}
+    if name in tools and isinstance(call.get("args", {}), dict):
+        try:
+            args = call.get("args", {})
+            if not set(tools[name].required).issubset(args):
+                return {"id": call.get("id"), "name": name, "response": result}
+            result = {"result": await tools[name].processor(args)}
+            # Handle legacy processors that return objects rather than JSON-native values.
+            result = json.loads(json.dumps(result, default=str))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Live tool %s failed (%s)", name, type(exc).__name__)
+            result = {"error": "Tool failed"}
+    return {"id": call.get("id"), "name": name, "response": result}
+
+
+async def stop_process(process):
+    if process is not None and process.returncode is None:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(process.wait(), 1)
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+
+
+class AlsaLiveAudio:
+    """Open and release audio devices only during a live session."""
+
+    def __init__(self, player, full_duplex=False):
+        self.player = player
+        self.full_duplex = full_duplex
+        self.capture = self.output = None
+        self.muted_until = 0.0
+
+    async def start(self):
+        from aiy.voice.audio import AudioFormat, arecord
+
+        self.capture = await asyncio.create_subprocess_exec(
+            *arecord(AudioFormat(16000, 1, 2)),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def read(self):
+        data = await self.capture.stdout.read(1280)
+        if not data:
+            raise RuntimeError("Microphone stopped")
+        if not self.full_duplex and (
+            self.output is not None
+            or self.player.is_playing()
+            or asyncio.get_running_loop().time() < self.muted_until
+        ):
+            return bytes(len(data))
+        return data
+
+    async def play(self, data):
+        from aiy.voice.audio import AudioFormat, aplay
+
+        # A tool may be playing a song independently using the legacy player.
+        if self.player.is_playing():
+            return
+        if self.output is None:
+            self.output = await asyncio.create_subprocess_exec(
+                *aplay(AudioFormat(24000, 1, 2)),
+                stdin=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        self.output.stdin.write(data)
+        await self.output.stdin.drain()
+
+    async def end_turn(self):
+        if self.output is not None:
+            self.output.stdin.close()
+            try:
+                await asyncio.wait_for(self.output.wait(), 8)
+            except asyncio.TimeoutError:
+                await stop_process(self.output)
+            self.output = None
+            self.muted_until = asyncio.get_running_loop().time() + 0.15
+
+    async def interrupt(self):
+        await stop_process(self.output)
+        self.output = None
+
+    async def close(self):
+        await self.interrupt()
+        await stop_process(self.capture)
+        self.capture = None
+
+
+class GeminiLiveSession:
+    def __init__(self, config, tools, audio, instructions, on_ready):
+        self.config = config
+        self.tools = {tool.name: tool for tool in tools}
+        self.audio = audio
+        self.instructions = instructions
+        self.on_ready = on_ready
+        self.handle = None
+        self.tool_tasks = {}
+        self.tool_results = {}
+        self.cancelled_ids = set()
+        self.tool_lock = asyncio.Lock()
+
+    async def _send_audio(self, ws):
+        while True:
+            data = await self.audio.read()
+            await ws.send_json(
+                {
+                    "realtimeInput": {
+                        "audio": {
+                            "data": base64.b64encode(data).decode("ascii"),
+                            "mimeType": "audio/pcm;rate=16000",
+                        }
+                    }
+                }
+            )
+
+    async def _respond(self, ws, call):
+        call_id = call["id"]
+        result = self.tool_results.get(call_id)
+        if result is None:
+            async with self.tool_lock:
+                result = await run_tool(call, self.tools)
+                self.tool_results[call_id] = result
+        if call_id not in self.cancelled_ids:
+            await ws.send_json({"toolResponse": {"functionResponses": [result]}})
+
+    async def _receive(self, ws):
+        async for message in ws:
+            if message.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                continue
+            event = json.loads(message.data)
+            update = event.get("sessionResumptionUpdate", {})
+            if update.get("resumable") and update.get("newHandle"):
+                self.handle = update["newHandle"]
+            if "goAway" in event and self.handle and not self.tool_tasks:
+                return
+            for call_id in event.get("toolCallCancellation", {}).get("ids", []):
+                self.cancelled_ids.add(call_id)
+                task = self.tool_tasks.get(call_id)
+                if task:
+                    task.cancel()
+            for call in event.get("toolCall", {}).get("functionCalls", []):
+                call_id = call.get("id")
+                if call_id and call_id not in self.tool_tasks and call_id not in self.cancelled_ids:
+                    task = asyncio.create_task(self._respond(ws, call))
+                    self.tool_tasks[call_id] = task
+
+                    def finished(done, key=call_id):
+                        self.tool_tasks.pop(key, None)
+                        if not done.cancelled() and done.exception() is not None:
+                            logger.warning("Could not deliver Gemini Live tool response")
+
+                    task.add_done_callback(finished)
+            server = event.get("serverContent", {})
+            if server.get("interrupted"):
+                await self.audio.interrupt()
+                continue
+            for part in server.get("modelTurn", {}).get("parts", []):
+                audio = part.get("inlineData", {})
+                if audio.get("mimeType", "").startswith("audio/pcm") and audio.get("data"):
+                    await self.audio.play(base64.b64decode(audio["data"], validate=True))
+            if server.get("turnComplete"):
+                await self.audio.end_turn()
+        if self.tool_tasks:
+            # A side-effecting call may have executed but not returned. Never replay it.
+            self.handle = None
+
+    async def run(self, stop):
+        key = os.getenv("GEMINI_LIVE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if not key:
+            logger.warning("Gemini Live needs GEMINI_LIVE_API_KEY or GEMINI_API_KEY")
+            return
+
+        async def connect(session):
+            ready = False
+            while True:
+                async with session.ws_connect(
+                    ENDPOINT + "?" + urlencode({"key": key}),
+                    heartbeat=20,
+                ) as ws:
+                    await ws.send_json(
+                        build_setup(
+                            self.config,
+                            self.tools.values(),
+                            self.instructions,
+                            self.handle,
+                        )
+                    )
+                    reply = await asyncio.wait_for(ws.receive(), 12)
+                    if reply.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                        raise RuntimeError("Gemini Live closed during setup")
+                    if "setupComplete" not in json.loads(reply.data):
+                        raise RuntimeError("Gemini Live setup rejected")
+                    if not ready:
+                        await self.audio.start()
+                        self.on_ready()
+                        ready = True
+                    sending = asyncio.create_task(self._send_audio(ws))
+                    receiving = asyncio.create_task(self._receive(ws))
+                    try:
+                        finished, _ = await asyncio.wait(
+                            (sending, receiving),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in finished:
+                            task.result()
+                    finally:
+                        sending.cancel()
+                        receiving.cancel()
+                        await asyncio.gather(sending, receiving, return_exceptions=True)
+                    await self.audio.interrupt()
+                    if self.handle is None:
+                        return
+
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None, connect=12)
+        ) as session:
+            connection = asyncio.create_task(connect(session))
+            stopped = asyncio.create_task(stop.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    (connection, stopped), return_when=asyncio.FIRST_COMPLETED
+                )
+                if connection in done:
+                    connection.result()
+            finally:
+                stopped.cancel()
+                connection.cancel()
+                await asyncio.gather(stopped, connection, return_exceptions=True)
+                calls = list(self.tool_tasks.values())
+                for task in calls:
+                    task.cancel()
+                await asyncio.gather(*calls, return_exceptions=True)
+                await self.audio.close()

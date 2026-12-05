@@ -1434,6 +1434,12 @@ class SpeechTranscriber:
                    contain speaker and emotion context for the conversation model.
         """
 
+        self.live_requested = False
+        tap_window = (
+            float(self.config.get("gemini_live_tap_seconds", 0.35))
+            if self.config.get("gemini_live_enabled", False) is True else 0
+        )
+        press_started = None
         chunks_deque = deque()
         status = RecordingStatus.NOT_STARTED
         prebuffer_chunks_to_skip = 0
@@ -1450,7 +1456,7 @@ class SpeechTranscriber:
 
         async def generate_audio_chunks():
             nonlocal status, chunks_deque, player_process, prebuffer_chunks_to_skip
-            nonlocal last_button_state
+            nonlocal last_button_state, press_started
 
             audio_format = AudioFormat(
                 sample_rate_hz=self.audio_sample_rate,
@@ -1562,10 +1568,21 @@ class SpeechTranscriber:
                 ):
                     stop_playing()
                     start_listening()
+                    press_started = time.monotonic()
                     prebuffer_chunks_to_skip = len(chunks_deque)
                     logger.info(f"{len(chunks_deque)} audio chunks buffered")
                     status = RecordingStatus.STARTED
                     continue
+
+                if tap_window and status == RecordingStatus.STARTED and press_started is not None:
+                    if time.monotonic() - press_started < tap_window:
+                        if button_state == ButtonState.DEPRESSED:
+                            self.live_requested = True
+                            recorder.done()
+                            return
+                        continue
+                    # A long hold is the original STT path, with the buffered audio intact.
+                    press_started = None
 
                 if not chunks_deque:
                     logger.debug("No audio chunk available")
@@ -1602,6 +1619,9 @@ class SpeechTranscriber:
                 if status != RecordingStatus.NOT_STARTED:
                     first_stt_chunk = chunk
                     break
+
+            if self.live_requested:
+                return "", ""
 
             if status == RecordingStatus.NOT_STARTED:
                 recorder_process = getattr(recorder, "_process", None)

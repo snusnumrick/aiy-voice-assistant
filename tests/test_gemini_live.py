@@ -1,0 +1,153 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from aiohttp import web
+
+import src.gemini_live as live
+
+
+def example_tool():
+    return SimpleNamespace(
+        name="weather",
+        description="Read current weather",
+        required=["place"],
+        parameters=[SimpleNamespace(name="place", type="string", description="Town")],
+        processor=AsyncMock(return_value={"degrees": 20}),
+    )
+
+
+def test_setup_default_and_configured_voice_and_shared_tool():
+    tool = example_tool()
+    assert live.build_setup({}, [], "Cubie")["setup"]["model"] == "models/gemini-4-live"
+
+    def voice(payload):
+        return payload["setup"]["generationConfig"]["speechConfig"]["voiceConfig"][
+            "prebuiltVoiceConfig"
+        ]["voiceName"]
+
+    assert voice(live.build_setup({}, [tool], "Cubie")) == "Charon"
+    setup = live.build_setup({"gemini_live_voice": "Kore"}, [tool], "Cubie", "resume")
+    assert voice(setup) == "Kore"
+    assert setup["setup"]["sessionResumption"]["handle"] == "resume"
+    (declared,) = setup["setup"]["tools"][0]["functionDeclarations"]
+    assert declared["name"] == tool.name
+    assert declared["parameters"]["required"] == ["place"]
+
+
+def test_invalid_tool_arguments_are_not_dispatched():
+    tool = example_tool()
+    result = asyncio.run(live.run_tool({"id": "1", "name": "weather"}, {"weather": tool}))
+    assert "error" in result["response"]
+    tool.processor.assert_not_called()
+
+
+def test_live_session_streams_audio_routes_tool_and_stops(monkeypatch):
+    async def exercise():
+        tool = example_tool()
+        stop = asyncio.Event()
+        ready = Mock()
+        output = asyncio.Event()
+        input_seen = asyncio.Event()
+        wire = {}
+
+        async def serve(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            wire["setup"] = await ws.receive_json()
+            await ws.send_json({"setupComplete": {}})
+            wire["input"] = await ws.receive_json()
+            input_seen.set()
+            await ws.send_json(
+                {
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "weather-1", "name": "weather", "args": {"place": "Bremen"}},
+                        ]
+                    }
+                }
+            )
+            wire["tool"] = await ws.receive_json()
+            await ws.send_json(
+                {
+                    "serverContent": {
+                        "modelTurn": {
+                            "parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "AAE="}}]
+                        },
+                        "turnComplete": True,
+                    }
+                }
+            )
+            await ws.receive()
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/", serve)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        monkeypatch.setattr(live, "ENDPOINT", f"http://127.0.0.1:{port}/")
+        monkeypatch.setenv("GEMINI_LIVE_API_KEY", "test-not-a-real-key")
+        first = True
+
+        async def read():
+            nonlocal first
+            if first:
+                first = False
+                return bytes(1280)
+            await asyncio.Future()
+
+        async def end_turn():
+            output.set()
+
+        audio = SimpleNamespace(
+            start=AsyncMock(),
+            read=read,
+            play=AsyncMock(),
+            end_turn=end_turn,
+            interrupt=AsyncMock(),
+            close=AsyncMock(),
+        )
+        session = live.GeminiLiveSession({}, [tool], audio, "Cubie", ready)
+        task = asyncio.create_task(session.run(stop))
+        try:
+            await asyncio.wait_for(input_seen.wait(), 2)
+            await asyncio.wait_for(output.wait(), 2)
+            stop.set()
+            await asyncio.wait_for(task, 2)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await runner.cleanup()
+
+        assert wire["input"]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
+        (reply,) = wire["tool"]["toolResponse"]["functionResponses"]
+        assert reply == {
+            "id": "weather-1",
+            "name": "weather",
+            "response": {"result": {"degrees": 20}},
+        }
+        tool.processor.assert_awaited_once_with({"place": "Bremen"})
+        audio.play.assert_awaited_once_with(bytes([0, 1]))
+        audio.close.assert_awaited_once()
+        ready.assert_called_once()
+
+    asyncio.run(exercise())
+
+
+def test_no_credentials_never_opens_microphone(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_LIVE_API_KEY", raising=False)
+
+    async def exercise():
+        audio = SimpleNamespace(start=AsyncMock())
+        ready = Mock()
+        session = live.GeminiLiveSession({}, [], audio, "Cubie", ready)
+        await session.run(asyncio.Event())
+        audio.start.assert_not_called()
+        ready.assert_not_called()
+
+    asyncio.run(exercise())

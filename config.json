@@ -1,4 +1,9 @@
 {
+    "gemini_live_enabled": false,
+    "gemini_live_model": "gemini-4-live",
+    "gemini_live_voice": "Charon",
+    "gemini_live_tap_seconds": 0.35,
+    "gemini_live_full_duplex": false,
   "llm_streaming": true,
   "audio_recording_chunk_duration_sec": 0.3,
   "audio_recorder_failure_retry_sec": 3.0,
