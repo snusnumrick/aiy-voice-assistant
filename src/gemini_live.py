@@ -199,15 +199,21 @@ class GeminiLiveSession:
             await ws.send_json({"toolResponse": {"functionResponses": [result]}})
 
     async def _receive(self, ws):
+        go_away = False
         async for message in ws:
             if message.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                 continue
             event = json.loads(message.data)
-            update = event.get("sessionResumptionUpdate", {})
-            if update.get("resumable") and update.get("newHandle"):
-                self.handle = update["newHandle"]
-            if "goAway" in event and self.handle and not self.tool_tasks:
-                return
+            if "sessionResumptionUpdate" in event:
+                update = event["sessionResumptionUpdate"]
+                # Google explicitly invalidates older checkpoints during generation
+                # and tool execution. A stale checkpoint would rewind the turn.
+                self.handle = (
+                    update.get("newHandle") or None
+                    if update.get("resumable") and not self.tool_tasks
+                    else None
+                )
+            go_away = go_away or "goAway" in event
             for call_id in event.get("toolCallCancellation", {}).get("ids", []):
                 self.cancelled_ids.add(call_id)
                 task = self.tool_tasks.get(call_id)
@@ -216,6 +222,9 @@ class GeminiLiveSession:
             for call in event.get("toolCall", {}).get("functionCalls", []):
                 call_id = call.get("id")
                 if call_id and call_id not in self.tool_tasks and call_id not in self.cancelled_ids:
+                    # Do not reconnect from before this tool call even if it
+                    # finishes just before the connection drops.
+                    self.handle = None
                     task = asyncio.create_task(self._respond(ws, call))
                     self.tool_tasks[call_id] = task
 
@@ -235,6 +244,8 @@ class GeminiLiveSession:
                     await self.audio.play(base64.b64decode(audio["data"], validate=True))
             if server.get("turnComplete"):
                 await self.audio.end_turn()
+            if go_away and self.handle and not self.tool_tasks:
+                return
         if self.tool_tasks:
             # A side-effecting call may have executed but not returned. Never replay it.
             self.handle = None
@@ -248,6 +259,9 @@ class GeminiLiveSession:
         async def connect(session):
             ready = False
             while True:
+                # Consume the checkpoint once; each socket must advertise its own
+                # safe continuation rather than retrying a previously used handle.
+                resume_handle, self.handle = self.handle, None
                 async with session.ws_connect(
                     ENDPOINT + "?" + urlencode({"key": key}),
                     heartbeat=20,
@@ -257,7 +271,7 @@ class GeminiLiveSession:
                             self.config,
                             self.tools.values(),
                             self.instructions,
-                            self.handle,
+                            resume_handle,
                         )
                     )
                     reply = await asyncio.wait_for(ws.receive(), 12)

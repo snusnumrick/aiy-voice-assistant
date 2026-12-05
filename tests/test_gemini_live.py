@@ -1,8 +1,10 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
+import pytest
 
 import src.gemini_live as live
 
@@ -149,5 +151,75 @@ def test_no_credentials_never_opens_microphone(monkeypatch):
         await session.run(asyncio.Event())
         audio.start.assert_not_called()
         ready.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("events_after_notice", "expected"),
+    [
+        ([], None),
+        ([{"sessionResumptionUpdate": {"resumable": True, "newHandle": "fresh"}}], "fresh"),
+    ],
+)
+def test_go_away_waits_for_safe_checkpoint(events_after_notice, expected):
+    async def exercise():
+        consumed = []
+        events = [
+            {"sessionResumptionUpdate": {"resumable": True, "newHandle": "old"}},
+            {"sessionResumptionUpdate": {"resumable": False}},
+            {"goAway": {"timeLeft": "5s"}},
+            {"serverContent": {"turnComplete": True}},
+            *events_after_notice,
+        ]
+
+        async def messages():
+            for event in events:
+                consumed.append(event)
+                yield SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(event))
+
+        audio = SimpleNamespace(end_turn=AsyncMock())
+        session = live.GeminiLiveSession({}, [], audio, "Cubie", Mock())
+        await session._receive(messages())
+        assert session.handle == expected
+        assert consumed == events
+        audio.end_turn.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+def test_disconnect_after_tool_dispatch_does_not_rewind_to_pre_tool_checkpoint():
+    async def exercise():
+        tool = example_tool()
+        ws_response = AsyncMock()
+
+        class Socket:
+            send_json = ws_response
+
+            async def __aiter__(self):
+                for event in [
+                    {"sessionResumptionUpdate": {"resumable": True, "newHandle": "before-call"}},
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {
+                                    "id": "side-effect",
+                                    "name": "weather",
+                                    "args": {"place": "Bremen"},
+                                },
+                            ]
+                        }
+                    },
+                ]:
+                    yield SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(event))
+                while not ws_response.await_count:
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+        session = live.GeminiLiveSession({}, [tool], Mock(), "Cubie", Mock())
+        await asyncio.wait_for(session._receive(Socket()), 0.5)
+        assert not session.tool_tasks
+        assert session.handle is None
+        tool.processor.assert_awaited_once()
 
     asyncio.run(exercise())
