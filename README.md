@@ -517,7 +517,8 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
   if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
 - Each new Live session sends Cubie's regular system prompt to Google,
   including its saved facts, temporary facts, and learned rules, along with the
-  time context. Legacy conversation transcripts are not sent as session history.
+  time context, without the text-to-speech engine's markup and filler
+  instructions. Legacy conversation transcripts are not sent as session history.
   Microphone audio and tool results also go to Google while Live is on.
 - Live can save facts and standing instructions directly to Cubie's existing
   memory files without speaking markup. Live transcripts join the regular

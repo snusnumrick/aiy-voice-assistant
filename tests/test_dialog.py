@@ -52,7 +52,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
         manager.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
         manager.conversation_manager = SimpleNamespace(
             enabled_tools=[SimpleNamespace(name="internet_search")],
-            get_system_prompt=lambda: "You are Cubie.",
+            get_system_prompt=lambda **kwargs: "You are Cubie.",
             store_live_memory=Mock(),
             record_live_turn=Mock(),
         )
@@ -89,13 +89,30 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
             patch.object(ConversationManager, "load_rules", return_value=["Saved rule."]),
         ):
             search_tool = SimpleNamespace(
-                name="internet_search", description="Search the web", parameters=[], required=[]
+                name="internet_search", description="Search the web", parameters=[], required=[],
+                rule_instructions={
+                    "russian": "Перед поиском скажи $tool_filler: Сейчас поищу$.",
+                    "english": "Before searching say $tool_filler: Let me search$.",
+                },
             )
-            manager = ConversationManager(config, Mock(), "UTC", enabled_tools=[search_tool])
+            ordinary_tool = SimpleNamespace(
+                name="example_tool", description="An example", parameters=[], required=[],
+                rule_instructions={
+                    "russian": "Ordinary tool instruction.",
+                    "english": "Ordinary tool instruction.",
+                },
+            )
+            manager = ConversationManager(
+                config, Mock(), "UTC", enabled_tools=[search_tool, ordinary_tool]
+            )
             dialog.conversation_manager = manager
-            for fact in ("First temporary fact.", "Updated temporary fact."):
+            for language, fact in (
+                ("ru", "First temporary fact."), ("en", "Updated temporary fact.")
+            ):
+                manager.optimize_prompt_internal_language = language
                 manager.ephemeral_facts = [fact]
-                expected = manager.get_system_prompt()
+                regular_prompt = manager.get_system_prompt()
+                expected = manager.get_system_prompt(native_audio=True)
                 with patch("src.dialog.GeminiLiveSession") as live:
                     live.return_value.run = AsyncMock()
                     await dialog.run_gemini_live()
@@ -103,6 +120,12 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
                 sent = build_setup(live_config, live_tools, instructions)
                 prompt = sent["setup"]["systemInstruction"]["parts"][0]["text"]
                 self.assertEqual(prompt.split("\nIn Live mode,", 1)[0], expected)
+                self.assertIn("$tool_filler:", regular_prompt)
+                self.assertNotIn("$tool_filler", prompt)
+                self.assertNotIn("$lang:", prompt)
+                self.assertIn("Call tools silently", prompt)
+                self.assertIn("Ordinary tool instruction.", prompt)
+                self.assertEqual(manager.get_system_prompt(), regular_prompt)
                 for line in ("Test time.", "Configured Cubie persona.", "Saved fact.",
                              "Saved rule.", fact):
                     self.assertIn(line, prompt)
