@@ -515,10 +515,12 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
 - Set `gemini_live_voice` to another Gemini Live preset if desired. Model
   defaults to `gemini-4-live`; the key is read from `GEMINI_LIVE_API_KEY` or,
   if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
-- Live sends microphone audio and tool results to Google while the mode is on.
-  It does not preload legacy conversation transcripts or learned facts. It
-  uses the existing registered Cubie tools and their configured providers; if
-  the legacy LLM uses its built-in search, Live uses Cubie's web-search tool.
+- Each new Live session sends Cubie's regular system prompt to Google,
+  including its saved facts, temporary facts, and learned rules, along with the
+  time context. Legacy conversation transcripts are not sent as session history.
+  Microphone audio and tool results also go to Google while Live is on.
+- Live uses the existing registered Cubie tools and their configured providers;
+  if the legacy LLM uses its built-in search, Live uses Cubie's web-search tool.
 - By default the mic sends silence while Cubie speaks, avoiding echo on the
   built-in speaker. With an echo-controlled setup, set
   `gemini_live_full_duplex` to `true` to interrupt replies by speaking.

@@ -52,8 +52,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
         manager.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
         manager.conversation_manager = SimpleNamespace(
             enabled_tools=[SimpleNamespace(name="internet_search")],
-            default_system_prompt="You are Cubie.",
-            _build_hard_rules=lambda: "",
+            get_system_prompt=lambda: "You are Cubie.",
         )
 
         async def live_run(stop):
@@ -67,6 +66,46 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(manager.button.when_pressed)
         manager.leds.update.assert_called_once()
+
+    async def test_live_setup_uses_current_regular_prompt_with_memories(self):
+        from src.conversation_manager import ConversationManager
+        from src.gemini_live import build_setup
+
+        config = {"system_prompt": "Configured Cubie persona."}
+        dialog = DialogManager.__new__(DialogManager)
+        dialog.config = config
+        dialog.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        dialog.leds = Mock()
+        dialog.response_player = Mock()
+        dialog.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+        with (
+            patch("src.conversation_manager.WebSearcher"),
+            patch("src.conversation_manager.ClaudeAIModel"),
+            patch("src.conversation_manager.get_tool_usage_stats", return_value=None),
+            patch("src.conversation_manager.get_current_datetime_english", return_value="Test time."),
+            patch.object(ConversationManager, "load_facts", return_value=["Saved fact."]),
+            patch.object(ConversationManager, "load_rules", return_value=["Saved rule."]),
+        ):
+            search_tool = SimpleNamespace(
+                name="internet_search", description="Search the web", parameters=[], required=[]
+            )
+            manager = ConversationManager(config, Mock(), "UTC", enabled_tools=[search_tool])
+            dialog.conversation_manager = manager
+            for fact in ("First temporary fact.", "Updated temporary fact."):
+                manager.ephemeral_facts = [fact]
+                expected = manager.get_system_prompt()
+                with patch("src.dialog.GeminiLiveSession") as live:
+                    live.return_value.run = AsyncMock()
+                    await dialog.run_gemini_live()
+                live_config, live_tools, _, instructions, _ = live.call_args.args
+                sent = build_setup(live_config, live_tools, instructions)
+                prompt = sent["setup"]["systemInstruction"]["parts"][0]["text"]
+                self.assertEqual(prompt.split("\nIn Live mode,", 1)[0], expected)
+                for line in ("Test time.", "Configured Cubie persona.", "Saved fact.",
+                             "Saved rule.", fact):
+                    self.assertIn(line, prompt)
+                if fact.startswith("Updated"):
+                    self.assertNotIn("First temporary fact.", prompt)
 
     def make_provider(self, provider="elevenlabs", model="eleven_multilingual_v2"):
         if provider == "yandex":
