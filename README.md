@@ -496,6 +496,49 @@ Once the assistant is running, here's how to interact with it:
 
 5. **Interrupting the Assistant:**
    - If you need to interrupt the assistant's response, simply press the button again.
+
+### Optional Gemini 4 Live mode
+
+Add this to the Pi's untracked `user.json` and restart Cubie:
+
+```json
+{
+  "gemini_live_enabled": true,
+  "gemini_live_voice": "Charon",
+  "gemini_live_thinking_level": "medium"
+}
+```
+
+- Tap and release the button in under about 0.35 s to start. When the microphone
+  is connected to Gemini, the LED is solid blue. Tap again to end the session.
+  If you hold the button instead, Cubie uses its existing push-to-talk engine.
+  Turning the flag off restores the original behavior for every press.
+- Set `gemini_live_voice` to another Gemini Live preset if desired. Model
+  defaults to `gemini-4-live`; the key is read from `GEMINI_LIVE_API_KEY` or,
+  if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
+- Gemini 4 Live defaults to `medium` reasoning. With `low`, `medium`, or
+  `high`, Cubie suppresses intermediate spoken updates and plays only the final
+  reply; that trades a longer wait for a more considered answer. Set `minimal`
+  to return to the fast streaming reply mode. This setting does not affect
+  push-to-talk or alternate Live models.
+- Each new Live session sends Cubie's regular system prompt to Google,
+  including its saved facts, temporary facts, and learned rules, along with the
+  time context, without the text-to-speech engine's markup and filler
+  instructions. Legacy conversation transcripts are not sent as session history.
+  Microphone audio and tool results also go to Google while Live is on.
+- Live can save facts and standing instructions directly to Cubie's existing
+  memory files without speaking markup. Live transcripts join the regular
+  conversation history and are available to the existing nightly memory pass.
+- Live uses the existing registered Cubie tools and their configured providers;
+  if the legacy LLM uses its built-in search, Live uses Cubie's web-search tool.
+- By default the mic sends silence while Cubie speaks, avoiding echo on the
+  built-in speaker. With an echo-controlled setup, set
+  `gemini_live_full_duplex` to `true` to interrupt replies by speaking.
+- Google can end a session for errors or limits. Cubie attempts session
+  resumption when Google provides a handle and otherwise returns to idle.
+  Do not confirm the feature works on hardware until both ALSA devices and
+  the LED have been tested on the Pi.
+
    - This will stop the current playback and allow you to speak.
 
 6. **Continuous Interaction:**

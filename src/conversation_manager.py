@@ -462,7 +462,7 @@ class ConversationManager:
         else:
             self.last_system_payload_for_dialog = initial_system_for_history
 
-    def _generate_tool_rules(self, language: str) -> str:
+    def _generate_tool_rules(self, language: str, *, native_audio: bool = False) -> str:
         """
         Collect and combine rule_instructions from all enabled tools.
 
@@ -502,6 +502,10 @@ class ConversationManager:
 
             if hasattr(tool, "rule_instructions") and language in tool.rule_instructions:
                 rule_text = tool.rule_instructions[language].strip()
+                if native_audio and "$tool_filler:" in rule_text:
+                    # These instructions are written for the text/TTS renderer.
+                    # Live's tool declarations and audio instructions replace them.
+                    continue
                 if rule_text:
                     rules.append(rule_text)
 
@@ -519,8 +523,18 @@ class ConversationManager:
                 rules += rule.strip()
         return rules
 
-    def _build_hard_rules(self) -> str:
+    def _build_hard_rules(self, *, native_audio: bool = False) -> str:
         use_english_meta = self.optimize_prompt_internal_language == "en"
+        if native_audio:
+            language = "english" if use_english_meta else "russian"
+            base_rules = (
+                "If time is provided without timezone, assume EST."
+                if use_english_meta
+                else "Если время указано без часового пояса, считай EST."
+            )
+            return "\n\n" + _combine_rules(
+                base_rules, self._generate_tool_rules(language, native_audio=True)
+            )
         if use_english_meta:
             base_rules = (
                 _get_base_rules_english_compact()
@@ -570,15 +584,18 @@ class ConversationManager:
         self._cached_dynamic_context_expires_at = now_ts + ttl
         return prefix
 
-    def _system_prompt_body(self) -> str:
+    def _system_prompt_body(self, *, native_audio: bool = False) -> str:
         from src.responce_player import emotions_prompt, language_prompt
 
         prompt = self.config.get("system_prompt", self.default_system_prompt)
         # Refresh hard rules because optional usage-based pruning is time-dependent.
-        self.hard_rules = self._build_hard_rules()
-        prompt += self.hard_rules
-        prompt += emotions_prompt()
-        prompt += language_prompt()
+        if native_audio:
+            prompt += self._build_hard_rules(native_audio=True)
+        else:
+            self.hard_rules = self._build_hard_rules()
+            prompt += self.hard_rules
+            prompt += emotions_prompt()
+            prompt += language_prompt()
 
         facts_for_prompt = self.facts
         combined_facts = []
@@ -611,8 +628,10 @@ class ConversationManager:
 
         return prompt
 
-    def get_system_prompt(self):
-        return self._system_prompt_context_prefix() + self._system_prompt_body()
+    def get_system_prompt(self, *, native_audio: bool = False):
+        return self._system_prompt_context_prefix() + self._system_prompt_body(
+            native_audio=native_audio
+        )
 
     def get_system_prompt_parts(self) -> tuple[str, str]:
         """
@@ -874,17 +893,8 @@ class ConversationManager:
                         logger.warning("Failed to apply LLM speaker ID %s: %s", speaker_id, e)
 
             response_text, facts = extract_facts(response_text, self.timezone)
-            if facts:
-                self.facts += facts
-                self.save_facts(self.facts)
-                logger.debug(f"Extracted facts: {facts}")
-
             response_text, rules = extract_rules(response_text)
-            self.rules += rules
-            self.save_rules(self.rules)
-
-            if rules:
-                logger.debug(f"Extracted rules: {rules}")
+            self._save_new_memories(facts, rules)
 
             for emo, t in extract_emotions(response_text, log_metadata_errors=False):
                 if emo is None:
@@ -1218,6 +1228,36 @@ class ConversationManager:
                 except Exception as e:
                     logger.warning(f"Error occurred while trying to remove {filepath}. Error: {e}")
         logger.debug(f"removed {num_removed} temp wav files")
+
+    def _save_new_memories(self, facts: list[str], rules: list[str]) -> None:
+        """Persist memory emitted by either conversation engine."""
+        if facts:
+            updated_facts = self.facts + facts
+            self.save_facts(updated_facts)
+            self.facts = updated_facts
+        if rules:
+            updated_rules = self.rules + rules
+            self.save_rules(updated_rules)
+            self.rules = updated_rules
+
+    def store_live_memory(self, text: str, *, as_rule: bool = False) -> bool:
+        """Save a structured Live memory without interpreting transcript markup."""
+        if not isinstance(text, str) or not text.strip():
+            return False
+        text = " ".join(text.split())
+        if as_rule:
+            if text not in self.rules:
+                self._save_new_memories([], [text])
+        elif not any(fact.partition(" : ")[2].strip() == text for fact in self.facts):
+            fact = get_current_date_time_for_facts(self.timezone) + " : " + text
+            self._save_new_memories([fact], [])
+        return True
+
+    def record_live_turn(self, user_text: str, assistant_text: str) -> None:
+        """Feed voice transcripts into the usual conversation and nightly memory pass."""
+        for role, text in (("user", user_text), ("assistant", assistant_text)):
+            if text := text.strip():
+                self.message_history.append({"role": role, "content": text})
 
     def add_pending_reminder_fact(self, reminder: dict) -> None:
         message = reminder.get("message")

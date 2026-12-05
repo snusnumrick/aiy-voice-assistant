@@ -150,6 +150,18 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tokens=0", log_text)
 
     async def test_transcriber_forwards_first_chunk_after_button_wait(self):
+        await self._exercise_live_gesture(enabled=False, brief=False)
+
+    async def test_disabled_live_leaves_short_press_on_existing_engine(self):
+        await self._exercise_live_gesture(enabled=False, brief=True)
+
+    async def test_enabled_live_short_press_does_not_call_stt(self):
+        await self._exercise_live_gesture(enabled=True, brief=True)
+
+    async def test_enabled_live_long_press_keeps_prebuffer(self):
+        await self._exercise_live_gesture(enabled=True, brief=False)
+
+    async def _exercise_live_gesture(self, enabled, brief):
         class FakeRecorder:
             def __enter__(self):
                 return self
@@ -159,6 +171,9 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
 
             def record(self, *args, **kwargs):
                 yield from (b"first", b"second", b"third", b"fourth")
+
+            def done(self):
+                pass
 
         class FakeSpeechService:
             supports_async_audio_generator = True
@@ -177,6 +192,7 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
                     [
                         audio.ButtonState.DEPRESSED,
                         audio.ButtonState.PRESSED,
+                        audio.ButtonState.DEPRESSED if brief else audio.ButtonState.PRESSED,
                     ]
                 )
 
@@ -192,6 +208,7 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
             "stt_debug_recording_enabled": False,
             "emotion_audio_limit_sec": 0,
             "speaker_audio_limit_sec": 0,
+            "gemini_live_enabled": enabled,
         }.get(key, default)
         transcriber.emotion_engine = None
         transcriber.speaker_engine = None
@@ -209,15 +226,23 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
         transcriber.timezone = "UTC"
         transcriber.check_and_schedule_tasks = AsyncMock()
 
+        clock = MagicMock(wraps=audio.time)
+        clock.monotonic.side_effect = [0, 0.12] if brief else [0, 0.38]
         with (
             patch.object(audio, "Recorder", FakeRecorder),
+            patch.object(audio, "time", clock),
             self.assertLogs("src.audio", level="INFO") as logs,
         ):
             text, annotations = await transcriber.transcribe_speech()
 
-        self.assertEqual(text, "heard")
         self.assertEqual(annotations, "")
-        self.assertEqual(transcriber.speech_service.chunks[0], b"first")
+        self.assertEqual(transcriber.live_requested, enabled and brief)
+        if enabled and brief:
+            self.assertEqual(text, "")
+            self.assertEqual(transcriber.speech_service.chunks, [])
+        else:
+            self.assertEqual(text, "heard")
+            self.assertEqual(transcriber.speech_service.chunks[0], b"first")
         self.assertIn("Button state transition:", "\n".join(logs.output))
 
     async def test_transcriber_skips_stt_when_recorder_ends_before_button(self):
