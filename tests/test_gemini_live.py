@@ -21,7 +21,7 @@ def example_tool():
 
 def test_setup_default_and_configured_voice_and_shared_tool():
     tool = example_tool()
-    assert live.build_setup({}, [], "Cubie")["setup"]["model"] == "models/gemini-4-live"
+    assert live.build_setup({}, [], "Cubie")["setup"]["model"] == "models/gemini-live-1"
 
     def voice(payload):
         return payload["setup"]["generationConfig"]["speechConfig"]["voiceConfig"][
@@ -29,8 +29,8 @@ def test_setup_default_and_configured_voice_and_shared_tool():
         ]["voiceName"]
 
     assert voice(live.build_setup({}, [tool], "Cubie")) == "Charon"
-    setup = live.build_setup({"gemini_live_voice": "Kore"}, [tool], "Cubie", "resume")
-    assert voice(setup) == "Kore"
+    setup = live.build_setup({"gemini_live_voice": "en-us-concierge-14"}, [tool], "Cubie", "resume")
+    assert voice(setup) == "en-us-concierge-14"
     assert setup["setup"]["sessionResumption"]["handle"] == "resume"
     (declared,) = setup["setup"]["tools"][0]["functionDeclarations"]
     assert setup["setup"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM"}
@@ -43,6 +43,8 @@ def test_setup_default_and_configured_voice_and_shared_tool():
     ({"gemini_live_thinking_level": " low "}, "LOW"),
     ({"gemini_live_thinking_level": "high"}, "HIGH"),
     ({"gemini_live_thinking_level": "minimal"}, None),
+    ({"gemini_live_model": "models/gemini-live-1"}, "MEDIUM"),
+    ({"gemini_live_model": "gemini-4-live"}, "MEDIUM"),
     ({"gemini_live_model": "gemini-2.5-flash-native-audio-preview"}, None),
 ])
 def test_thinking_config_changes_only_supported_model_and_tool_behavior(config, expected):

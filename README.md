@@ -514,9 +514,9 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
   If you hold the button instead, Cubie uses its existing push-to-talk engine.
   Turning the flag off restores the original behavior for every press.
 - Set `gemini_live_voice` to another Gemini Live preset if desired. Model
-  defaults to `gemini-4-live`; the key is read from `GEMINI_LIVE_API_KEY` or,
+  defaults to `gemini-live-1`; the key is read from `GEMINI_LIVE_API_KEY` or,
   if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
-- Gemini 4 Live defaults to `medium` reasoning. With `low`, `medium`, or
+- Gemini Live 1 and Gemini 4 Live default to `medium` reasoning. With `low`, `medium`, or
   `high`, Cubie suppresses intermediate spoken updates and plays only the final
   reply; that trades a longer wait for a more considered answer. Set `minimal`
   to return to the fast streaming reply mode. This setting does not affect

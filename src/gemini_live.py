@@ -15,13 +15,15 @@ ENDPOINT = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 PARAM_TYPES = {"string", "number", "integer", "boolean", "object", "array"}
+DEFAULT_MODEL = "gemini-live-1"
+THINKING_MODELS = {"gemini-live-1", "gemini-4-live"}
 THINKING_LEVELS = {"MINIMAL", "LOW", "MEDIUM", "HIGH"}
 
 
 def thinking_level(config):
     # Other Live models have different thinking schemas; preserve their setup.
-    model = config.get("gemini_live_model", "gemini-4-live").removeprefix("models/")
-    if model != "gemini-4-live":
+    model = config.get("gemini_live_model", DEFAULT_MODEL).removeprefix("models/")
+    if model not in THINKING_MODELS:
         return "MINIMAL"
     level = str(config.get("gemini_live_thinking_level", "MEDIUM")).strip().upper()
     if level not in THINKING_LEVELS:
@@ -30,7 +32,7 @@ def thinking_level(config):
 
 
 def build_setup(config, tools, instructions, resume_handle=None):
-    model = config.get("gemini_live_model", "gemini-4-live").removeprefix("models/")
+    model = config.get("gemini_live_model", DEFAULT_MODEL).removeprefix("models/")
     voice = config.get("gemini_live_voice", "Charon")
     level = thinking_level(config)
     declarations = []

@@ -1,6 +1,6 @@
 {
     "gemini_live_enabled": false,
-    "gemini_live_model": "gemini-4-live",
+    "gemini_live_model": "gemini-live-1",
     "gemini_live_voice": "Charon",
     "gemini_live_thinking_level": "medium",
     "gemini_live_tap_seconds": 0.35,
