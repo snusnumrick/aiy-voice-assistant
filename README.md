@@ -539,7 +539,7 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
   Do not confirm the feature works on hardware until both ALSA devices and
   the LED have been tested on the Pi.
 
-### Opt-in GPT-Live 1.2 addressee trial
+### Optional GPT-Live 1.2 addressee-aware mode
 
 Set these overrides in the Pi's untracked `user.json`:
 
@@ -548,18 +548,24 @@ Set these overrides in the Pi's untracked `user.json`:
   "gemini_live_enabled": true,
   "live_provider": "openai",
   "openai_live_speech_eagerness": "low",
-  "openai_live_max_seconds": 300
+  "openai_live_max_seconds": 300,
+  "openai_live_idle_seconds": 60
 }
 ```
 
 The same short press starts the trial and the next press stops it. The active LED
 indicates that microphone audio is being sent to OpenAI; decline to enable this
 mode around anyone who has not agreed. It does not automatically listen outside
-an explicitly started session. It ends after five minutes by default. Use the
+an explicitly started session. It ends after 60 seconds without speech or five
+minutes total by default; both are configurable (0 disables the idle timeout). Use the
 existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). For this initial
-trial, the existing system prompt and saved facts are available, but no tools or
-durable transcript logging are used; `store` is false. The assistant responds only to speech directed at it and is
-instructed to ignore side conversations. This is not proof of perfect speaker
+mode, GPT-Live receives the ordinary system prompt and saved facts, and delegates to
+its configured Responses backend (`gpt-6-luna` by default). The same registered
+Cubie tools and memory processors are available. Tool actions require a clearly
+addressed request; for side effects explicitly address Cubie. Only clearly addressed
+exchanges are passed into ordinary memory; nearby conversations are not saved.
+`store` is false. The assistant is instructed to ignore side conversations. Both
+Live providers can call `current_local_time` whenever actual current time is needed. This is not proof of perfect speaker
 recognition, so test in the actual room. Set `live_provider` back to `gemini`
 to restore Gemini Live; ordinary push-to-talk is unchanged. Half-duplex remains
 the default to avoid speaker echo.

@@ -52,7 +52,11 @@ def test_wire_and_stop(monkeypatch):
             await ws.prepare(request)
             wire['setup'] = await ws.receive_json()
             await ws.send_json({'type': 'session.started'})
-            wire['input'] = await ws.receive_json()
+            while True:
+                first = await ws.receive_json()
+                if first.get("type") == "session.input_audio.append":
+                    wire["input"] = first
+                    break
             await ws.send_json({'type': 'session.input_transcript.delta', 'delta': 'private ambient words'})
             await ws.send_json({'type': 'session.output_audio.delta','delta': base64.b64encode(bytes(4800)).decode()})
             stop.set()
@@ -86,4 +90,88 @@ def test_wire_and_stop(monkeypatch):
             audio.close.assert_awaited_once()
         finally:
             await runner.cleanup()
+    asyncio.run(check())
+
+
+def test_idle_wait_is_extended_by_new_speech_and_zero_audio_is_not_activity():
+    async def check():
+        import time
+        audio = AsyncMock()
+        session = live.OpenAILiveSession({}, audio, Mock())
+        t = session.last_activity
+        await session._play(bytes(4800))
+        assert session.last_activity == t
+        task = asyncio.create_task(session._wait_for_idle(.045))
+        await asyncio.sleep(.025)
+        await session._play(b"\x01\x01" * 240)
+        assert session.last_activity > t
+        await asyncio.sleep(.025)
+        assert not task.done()
+        await asyncio.wait_for(task, .1)
+    asyncio.run(check())
+
+
+def test_address_gate_filters_overheard_and_guards_writes():
+    gate = live.AddressGate()
+    gate.append({"delta": "Маша, а Кубик пусть отдыхает.", "start_ms": 0, "end_ms": 2000})
+    assert not gate.allow("current_local_time", "Маша, а Кубик пусть отдыхает.")
+    gate.append({"delta": "Кубик, сколько времени?", "start_ms": 4000, "end_ms": 5000})
+    assert gate.allow("current_local_time", "Кубик сколько времени")
+    assert gate.allow("current_local_time", "Маша, который час? Кубик, сколько времени?")
+    assert not gate.allow("cubie_remember", "Маша, который час? Кубик, сколько времени?")
+    assert not gate.allow("current_local_time", "другая фраза")
+    gate.answered(gate.serial)
+    gate.append({"delta": "А завтра?", "start_ms": 7000, "end_ms": 8000})
+    assert gate.allow("current_local_time", "А завтра?")
+    assert not gate.allow("cubie_remember", "А завтра?")
+    gate.append({"delta": "Петя, купи молоко", "start_ms": 10000, "end_ms": 11500})
+    assert not gate.allow("send_email_to_user", "Петя купи молоко")
+
+def test_clock_actual_time_and_schema():
+    from src.live_tools import current_time_tool
+    tool = current_time_tool("America/Los_Angeles")
+    value = asyncio.run(tool.processor({}))
+    assert value["local_datetime"].endswith(("-07:00", "-08:00"))
+    settings = live.build_session({}, "context", [tool])["session"]
+    assert settings["delegation"]["responses"]["tools"][0]["name"] == "current_local_time"
+    assert "addressed_request" in settings["delegation"]["responses"]["tools"][0]["parameters"]["required"]
+    from src.gemini_live import build_setup
+    gemini = build_setup({}, [tool], "context")["setup"]
+    assert gemini["tools"][0]["functionDeclarations"][0]["name"] == "current_local_time"
+
+def test_memory_only_for_addressed_exchange():
+    async def check():
+        saved = Mock()
+        session = live.OpenAILiveSession({}, AsyncMock(), Mock(), on_turn=saved)
+        session._transcript("session.input_transcript.delta", {"delta": "Маша, купи молоко.", "start_ms": 0, "end_ms": 1000})
+        session._transcript("session.output_transcript.delta", {"delta": "Хорошо."})
+        session._flush_exchange()
+        saved.assert_not_called()
+        session._transcript("session.input_transcript.delta", {"delta": "Кубик, я люблю чай.", "start_ms": 3000, "end_ms": 4500})
+        session._transcript("session.output_transcript.delta", {"delta": "Понятно."})
+        session._flush_exchange()
+        saved.assert_called_once_with("Кубик, я люблю чай.", "Понятно.")
+    asyncio.run(check())
+
+
+def test_guarded_function_calls_and_deduplication():
+    from types import SimpleNamespace
+    async def check():
+        tool = SimpleNamespace(name="current_local_time", required=[], processor=AsyncMock(return_value={"time":"12:10"}))
+        ws = AsyncMock()
+        session = live.OpenAILiveSession({}, AsyncMock(), Mock(), tools=[tool])
+        session.gate.append({"delta":"Кубик, сколько времени?", "start_ms":0, "end_ms":1500})
+        call = {"type":"function_call","call_id":"c1","name":"current_local_time","arguments":'{"addressed_request":"Кубик, сколько времени?"}'}
+        event = {"delegation_id":"d1", "event":{"type":"response.output_item.done", "response_id":"r1", "item":call}}
+        await session._backend_event(ws,event)
+        await session._backend_event(ws,event)
+        await session._backend_event(ws,{"delegation_id":"d1","event":{"type":"response.completed","response":{"id":"r1"}}})
+        await asyncio.gather(*session.tool_tasks)
+        tool.processor.assert_awaited_once_with({})
+        assert [c.args[0]["type"] for c in ws.send_json.await_args_list] == ["response.item.create", "response.create"]
+        ws.reset_mock()
+        session.gate.append({"delta":"Петя, сколько времени?", "start_ms":4000, "end_ms":5500})
+        await session._execute_calls(ws, [(dict(call,call_id="c2",arguments='{"addressed_request":"Петя, сколько времени?"}'),True)])
+        tool.processor.assert_awaited_once()
+        assert "not clearly addressed" in ws.send_json.await_args_list[0].args[0]["item"]["output"]
     asyncio.run(check())
