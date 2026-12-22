@@ -554,7 +554,7 @@ Set these overrides in the Pi's untracked `user.json`:
 ```
 
 The same short press starts the trial and the next press stops it. The active LED
-indicates that microphone audio is being sent to OpenAI; decline to enable this
+indicates that microphone audio is being sent to the selected Live provider; decline to enable this
 mode around anyone who has not agreed. It does not automatically listen outside
 an explicitly started session. It ends after 60 seconds without speech or five
 minutes total by default; both are configurable (0 disables the idle timeout). Use the
@@ -571,6 +571,15 @@ Live providers can call `current_local_time` whenever actual current time is nee
 recognition, so test in the actual room. Set `live_provider` back to `gemini`
 to restore Gemini Live; ordinary push-to-talk is unchanged. Half-duplex remains
 the default to avoid speaker echo.
+
+Before opening the microphone GPT-Live must accept the session. If OpenAI refuses
+with HTTP 429 or a credit, usage or spend-limit error, Cubie starts a new Gemini
+Live session using the existing Gemini configuration; a stopped session never
+restarts. A mid-session quota error also falls back without replaying audio or
+tool calls. There is no documented prepaid balance query for a project key.
+Configure a project/key hard spending limit in the API platform if a reserve is
+needed; no extra paid request is made just to check the balance. The next Live
+activation tries OpenAI again.
 
    - This will stop the current playback and allow you to speak.
 

@@ -34,6 +34,38 @@ ADDRESS_RULES = (
 )
 
 
+# WebSocket admission is the supported check for this project key's access.
+# There is no documented API that returns the remaining prepaid credit balance
+# to an ordinary project key. A credit/spend limit can also be reached mid-call.
+_QUOTA_CODES = frozenset((
+    "credit_balance_exhausted", "insufficient_quota", "insufficient_funds",
+    "billing_hard_limit_reached", "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
+    "organization_usage_limit_exceeded", "rate_limit_exceeded", "slow_down",
+))
+
+
+class OpenAILiveUnavailable(RuntimeError):
+    """The provider cannot admit/continue a session; Gemini may take over."""
+
+
+def quota_error(error):
+    """Return a recognized code, without logging provider messages/private input."""
+    if isinstance(error, dict):
+        for field in ("code", "type"):
+            value = error.get(field)
+            if isinstance(value, str) and value in _QUOTA_CODES:
+                return value
+    return None
+
+
+def raise_session_error(error):
+    code = quota_error(error)
+    if code:
+        raise OpenAILiveUnavailable(code)
+    raise RuntimeError("OpenAI Live session rejected or failed")
+
+
 def tool_schema(tool):
     properties = {}
     for p in tool.parameters:
@@ -277,6 +309,13 @@ class OpenAILiveSession:
             self.backend_active = False
             self.pending_calls.pop(e.get("response", {}).get("id"), None)
             self.pending_calls.pop(event.get("delegation_id"), None)
+            code = quota_error(e.get("response", {}).get("error")) or quota_error(e.get("error"))
+            if code:
+                raise OpenAILiveUnavailable(code)
+        elif kind == "error":
+            code = quota_error(e.get("error"))
+            if code:
+                raise OpenAILiveUnavailable(code)
 
     async def _time_updates(self, ws):
         last = None
@@ -320,8 +359,7 @@ class OpenAILiveSession:
                 self.closed.set()
                 return
             elif kind == "error":
-                error = event.get("error", {})
-                raise RuntimeError("OpenAI Live session error: " + str(error.get("code", "unknown")))
+                raise_session_error(event.get("error"))
             # Only a turn to which the model chose to reply is passed to the regular memory.
 
     async def _wait_for_idle(self, seconds):
@@ -338,9 +376,10 @@ class OpenAILiveSession:
 
     async def run(self, stop):
         key = os.getenv("OPENAI_LIVE_API_KEY") or os.getenv("OPENAI_API_KEY")
-        if not key:
-            logger.warning("GPT-Live needs OPENAI_LIVE_API_KEY or OPENAI_API_KEY")
+        if stop.is_set():
             return
+        if not key:
+            raise OpenAILiveUnavailable("missing_api_key")
         max_seconds = min(1800, max(15, float(self.config.get("openai_live_max_seconds", 300))))
         idle_seconds = max(0, float(self.config.get("openai_live_idle_seconds", 60)))
         headers = {"Authorization": "Bearer " + key,
@@ -365,7 +404,7 @@ class OpenAILiveSession:
                             task.cancel()
                         await asyncio.gather(setup, cancelled, return_exceptions=True)
                     if reply.get("type") != "session.started":
-                        raise RuntimeError("OpenAI Live setup rejected")
+                        raise_session_error(reply.get("error"))
                     if stop.is_set():
                         await ws.send_json({"type": "session.close"})
                         return
@@ -404,6 +443,12 @@ class OpenAILiveSession:
                             await asyncio.wait_for(self.closed.wait(), 5)
                         except asyncio.TimeoutError:
                             logger.warning("GPT-Live final close event not received")
+        except aiohttp.WSServerHandshakeError as exc:
+            # aiohttp exposes status, not the rejected WebSocket response body.
+            # 429 can mean billing limits or throttling; either warrants fallback.
+            if exc.status == 429:
+                raise OpenAILiveUnavailable("websocket_http_429") from None
+            raise
         finally:
             for task in tasks:
                 task.cancel()

@@ -183,3 +183,52 @@ def test_weather_query_accepted_without_lexical_assumptions():
     # The source of a real tool request is the model, not arbitrary input text.
     tracker.append({'delta': 'Что насчёт завтра?', 'start_ms': 11000, 'end_ms': 13000})
     assert tracker.allow('enhanced_weather_info', 'Что насчёт завтра?')
+
+
+@pytest.mark.parametrize("rejection", ["credit_balance_exhausted", "project_spend_limit_exceeded", "http_429", "invalid_request"])
+def test_provider_admission_before_microphone(monkeypatch, rejection):
+    async def check():
+        audio = AsyncMock()
+        ready = Mock()
+        async def serve(request):
+            if rejection == "http_429":
+                return web.json_response({"error": {"code": "credit_balance_exhausted"}}, status=429)
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            assert (await ws.receive_json())["type"] == "session.start"
+            await ws.send_json({"type": "error", "error": {"code": rejection}})
+            return ws
+        app = web.Application()
+        app.router.add_get("/live", serve)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        monkeypatch.setattr(live, "ENDPOINT", "ws://127.0.0.1:%d/live" % site._server.sockets[0].getsockname()[1])
+        monkeypatch.setenv("OPENAI_LIVE_API_KEY", "synthetic")
+        try:
+            session = live.OpenAILiveSession({}, audio, ready)
+            if rejection == "invalid_request":
+                with pytest.raises(RuntimeError) as caught:
+                    await session.run(asyncio.Event())
+                assert not isinstance(caught.value, live.OpenAILiveUnavailable)
+            else:
+                with pytest.raises(live.OpenAILiveUnavailable):
+                    await session.run(asyncio.Event())
+            audio.start.assert_not_awaited()
+            audio.read.assert_not_awaited()
+            ready.assert_not_called()
+            audio.close.assert_awaited_once()
+        finally:
+            await runner.cleanup()
+    asyncio.run(check())
+
+
+def test_backend_quota_failure_is_not_replayed():
+    async def check():
+        session = live.OpenAILiveSession({}, AsyncMock(), Mock())
+        with pytest.raises(live.OpenAILiveUnavailable, match="credit_balance_exhausted"):
+            await session._backend_event(AsyncMock(), {
+                "event":{"type": "response.failed", "response":{"error":{"code":"credit_balance_exhausted"}}}
+            })
+    asyncio.run(check())

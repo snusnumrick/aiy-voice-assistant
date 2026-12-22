@@ -69,6 +69,44 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(manager.button.when_pressed)
         manager.leds.update.assert_called_once()
 
+    async def test_openai_unavailable_uses_gemini_without_replaying(self):
+        from src.openai_live import OpenAILiveUnavailable
+
+        for stopped in (False, True):
+            dialog = DialogManager.__new__(DialogManager)
+            dialog.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+            dialog.leds = Mock()
+            dialog.config = {"live_provider": "openai", "gemini_live_voice": "existing-voice"}
+            dialog.response_player = Mock()
+            dialog.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+            dialog.conversation_manager = SimpleNamespace(
+                enabled_tools=[SimpleNamespace(name="internet_search")],
+                get_system_prompt=lambda **kwargs: "You are Cubie. Saved fact.",
+                store_live_memory=Mock(), record_live_turn=Mock(),
+            )
+
+            async def unavailable(stop):
+                if stopped:
+                    stop.set()
+                raise OpenAILiveUnavailable("credit_balance_exhausted")
+
+            with patch("src.dialog.OpenAILiveSession") as primary, patch("src.dialog.GeminiLiveSession") as fallback:
+                primary.return_value.run = AsyncMock(side_effect=unavailable)
+                fallback.return_value.run = AsyncMock()
+                await dialog.run_gemini_live()
+                primary.return_value.run.assert_awaited_once()
+                if stopped:
+                    fallback.assert_not_called()
+                else:
+                    fallback.return_value.run.assert_awaited_once_with(primary.return_value.run.call_args.args[0])
+                    config, tools, audio, instructions, _ = fallback.call_args.args
+                    self.assertEqual(config["gemini_live_voice"], "existing-voice")
+                    self.assertEqual(config["live_provider"], "openai")
+                    self.assertIn("Saved fact.", instructions)
+                    self.assertEqual({tool.name for tool in tools}, {tool.name for tool in primary.call_args.kwargs["tools"]})
+                    self.assertIsNot(audio, primary.call_args.args[1])
+                self.assertIsNone(dialog.button.when_pressed)
+
     async def test_live_setup_uses_current_regular_prompt_with_memories(self):
         from src.conversation_manager import ConversationManager
         from src.gemini_live import build_setup, run_tool

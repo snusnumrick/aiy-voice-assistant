@@ -48,7 +48,7 @@ from .conversation_manager import (
 )
 from .emotion_engine import EmotionEngine
 from .gemini_live import AlsaLiveAudio, GeminiLiveSession, memory_tools
-from .openai_live import OpenAILiveSession
+from .openai_live import OpenAILiveSession, OpenAILiveUnavailable
 from .live_tools import current_time_tool
 from .responce_player import ResponsePlayer
 from .response_metadata import strip_service_metadata
@@ -408,7 +408,17 @@ class DialogManager:
 
             checks = asyncio.create_task(keep_background_tasks_running())
             try:
-                await session.run(stop)
+                try:
+                    await session.run(stop)
+                except OpenAILiveUnavailable as exc:
+                    if self.config.get("live_provider", "gemini") != "openai":
+                        raise
+                    if not stop.is_set():
+                        # OpenAI.run closes the socket/audio before returning.
+                        # Do not replay any interrupted turn or tool call.
+                        logger.warning("GPT-Live unavailable (%s); switching to Gemini Live", exc)
+                        self.leds.update(Leds.rgb_off())
+                        await self._gemini_session(manager, tools, color).run(stop)
             finally:
                 checks.cancel()
                 await asyncio.gather(checks, return_exceptions=True)
