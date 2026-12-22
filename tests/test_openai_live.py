@@ -21,6 +21,20 @@ def test_build_session_and_scope():
         live.build_session({'openai_live_speech_eagerness': 'bad'})
 
 
+def test_prompt_generated_voice_id_and_delivery():
+    built_in = live.build_session({"openai_live_voice": "ash"})["session"]
+    assert built_in["audio"]["output"]["voice"] == "ash"
+    custom = live.build_session({
+        "openai_live_voice": "voice_test123",
+        "openai_live_voice_description": "Low, calm, conversational adult voice."
+    }, "Saved facts")["session"]
+    assert custom["audio"]["output"]["voice"] == {"id": "voice_test123"}
+    assert "Saved facts" in custom["instructions"]
+    assert "Low, calm, conversational adult voice." in custom["instructions"]
+    assert "third person" in custom["instructions"]
+    assert custom["store"] is False
+
+
 def test_continuous_silence_does_not_open_output_or_keep_mic_muted():
     async def check():
         audio = AsyncMock()

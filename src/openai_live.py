@@ -88,13 +88,21 @@ def build_session(config, context="", tools=()):
     eagerness = config.get("openai_live_speech_eagerness", "low")
     if eagerness not in ("low", "medium", "high"):
         raise ValueError("openai_live_speech_eagerness must be low, medium, or high")
+    voice = config.get("openai_live_voice", "ash")
+    if not isinstance(voice, str) or not voice.strip():
+        raise ValueError("openai_live_voice must be a built-in name or saved voice ID")
+    voice_spec = {"id": voice} if voice.startswith("voice_") else voice
+    voice_description = config.get("openai_live_voice_description", "")
+    instructions = (context + "\n\n" if context else "") + ADDRESS_RULES
+    if voice_description:
+        instructions += "\nVoice delivery: " + voice_description
     payload = {
         "type": "session.start",
         "session": {
             "model": config.get("openai_live_model", "gpt-live-1.2"),
-            "instructions": (context + "\n\n" if context else "") + ADDRESS_RULES,
+            "instructions": instructions,
             "audio": {"format": {"type": "audio/pcm", "rate": 24000},
-                      "output": {"voice": config.get("openai_live_voice", "ash")}},
+                      "output": {"voice": voice_spec}},
             "speech_eagerness": eagerness,
             "store": False,
         },

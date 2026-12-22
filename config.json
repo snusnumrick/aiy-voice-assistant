@@ -3,6 +3,7 @@
     "live_provider": "gemini",
     "openai_live_model": "gpt-live-1.2",
     "openai_live_voice": "ash",
+    "openai_live_voice_description": "",
     "openai_live_speech_eagerness": "low",
     "openai_live_backend_model": "gpt-6-luna",
     "openai_live_max_seconds": 300,

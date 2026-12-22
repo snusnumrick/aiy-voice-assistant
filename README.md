@@ -558,7 +558,10 @@ indicates that microphone audio is being sent to the selected Live provider; dec
 mode around anyone who has not agreed. It does not automatically listen outside
 an explicitly started session. It ends after 60 seconds without speech or five
 minutes total by default; both are configurable (0 disables the idle timeout). Use the
-existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). For this initial
+existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). To use an original prompt-generated
+voice, set `openai_live_voice` to its saved `voice_...` ID and
+`openai_live_voice_description` to the original description plus desired delivery.
+Built-in voice names such as `ash` continue to work. For this initial
 mode, GPT-Live receives the ordinary system prompt and saved facts, and delegates to
 its configured Responses backend (`gpt-6-luna` by default). The same registered
 Cubie tools and memory processors are available. GPT-Live and its delegated
