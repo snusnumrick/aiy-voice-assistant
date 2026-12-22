@@ -1,5 +1,11 @@
 {
     "gemini_live_enabled": false,
+    "live_provider": "gemini",
+    "openai_live_model": "gpt-live-1.2",
+    "openai_live_voice": "marin",
+    "openai_live_speech_eagerness": "low",
+    "openai_live_max_seconds": 300,
+    "openai_live_full_duplex": false,
     "gemini_live_model": "gemini-live-1",
     "gemini_live_voice": "Charon",
     "gemini_live_thinking_level": "medium",

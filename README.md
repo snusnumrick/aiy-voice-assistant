@@ -539,6 +539,31 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
   Do not confirm the feature works on hardware until both ALSA devices and
   the LED have been tested on the Pi.
 
+### Opt-in GPT-Live 1.2 addressee trial
+
+Set these overrides in the Pi's untracked `user.json`:
+
+```json
+{
+  "gemini_live_enabled": true,
+  "live_provider": "openai",
+  "openai_live_speech_eagerness": "low",
+  "openai_live_max_seconds": 300
+}
+```
+
+The same short press starts the trial and the next press stops it. The active LED
+indicates that microphone audio is being sent to OpenAI; decline to enable this
+mode around anyone who has not agreed. It does not automatically listen outside
+an explicitly started session. It ends after five minutes by default. Use the
+existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). For this initial
+trial, the existing system prompt and saved facts are available, but no tools or
+durable transcript logging are used; `store` is false. The assistant responds only to speech directed at it and is
+instructed to ignore side conversations. This is not proof of perfect speaker
+recognition, so test in the actual room. Set `live_provider` back to `gemini`
+to restore Gemini Live; ordinary push-to-talk is unchanged. Half-duplex remains
+the default to avoid speaker echo.
+
    - This will stop the current playback and allow you to speak.
 
 6. **Continuous Interaction:**
