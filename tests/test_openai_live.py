@@ -175,3 +175,23 @@ def test_guarded_function_calls_and_deduplication():
         tool.processor.assert_awaited_once()
         assert "not clearly addressed" in ws.send_json.await_args_list[0].args[0]["item"]["output"]
     asyncio.run(check())
+
+
+def test_weather_after_greeting_with_no_wake_word_and_side_conversation():
+    gate = live.AddressGate()
+    gate.append({'delta': 'Привет, Кубик.', 'start_ms': 0, 'end_ms': 1400})
+    assert gate.explicit()
+    gate.answered(gate.serial)
+    gate.append({'delta': 'Какая сейчас погода?', 'start_ms': 4000, 'end_ms': 5600})
+    assert gate.conversational()
+    assert gate.allow('enhanced_weather_info', 'Какая сейчас погода?')
+    assert gate.allow('enhanced_weather_info', 'Привет, Кубик! Какая сейчас погода?')
+    assert not gate.allow('send_email_to_user', 'Какая сейчас погода?')
+    gate.answered(gate.serial)
+    gate.append({'delta': 'Маша, какая завтра погода?', 'start_ms': 11000, 'end_ms': 13000})
+    assert not gate.allow('enhanced_weather_info', 'Маша, какая завтра погода?')
+    # Even after a fresh direct exchange, a vocative to someone else is rejected.
+    gate.append({'delta': 'Привет, Кубик!', 'start_ms': 16000, 'end_ms': 18000})
+    gate.answered(gate.serial)
+    gate.append({'delta': 'Какая завтра погода, Маша?', 'start_ms': 21000, 'end_ms': 23000})
+    assert not gate.allow('enhanced_weather_info', 'Какая завтра погода, Маша?')

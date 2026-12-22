@@ -93,10 +93,17 @@ def build_session(config, context="", tools=()):
 # Names mentioned in the third person do not satisfy the vocative form.
 NAME = r"(?:кубик|cubie|cubic)"
 DIRECT = re.compile(r"(?:^|^привет[, ]+|^слушай[, ]+|^эй[, ]+)" + NAME +
-    r"(?:[,:!?]|\s+(?:скажи|расскажи|напомни|запомни|помоги|можешь|как|что|сколько|который|найди|проверь|покажи|включи|выключи|поставь|отправь|ты|пожалуйста|давай|где|когда|почему|hello|please|what|can|tell)\b|$)", re.I)
-END_DIRECT = re.compile(r",\s*" + NAME + r"[!?]?\s*$", re.I)
-FOLLOWUP = re.compile(r"^(?:а\b|и\b|ещ[её]\b|да\b|нет\b|тогда\b|теперь\b|почему\b|подробнее\b|повтори\b|запомни\b|and\b|yes\b|no\b|why\b)", re.I)
-READ_ONLY = {"current_local_time", "internet_search", "list_web_search_reports",
+    r"(?:[.,:!?]|\s+(?:скажи|расскажи|напомни|запомни|помоги|можешь|как|что|сколько|который|найди|проверь|покажи|включи|выключи|поставь|отправь|ты|пожалуйста|давай|где|когда|почему|hello|please|what|can|tell)\b|$)", re.I)
+END_DIRECT = re.compile(r",\s*" + NAME + r"[.!?]?\s*$", re.I)
+FOLLOWUP = re.compile(
+    r"^(?:а|и|ещ[её]|да|нет|тогда|теперь|почему|подробнее|повтори|запомни|"
+    r"как|какая|какой|какое|какие|какую|сколько|что|где|когда|кто|который|зачем|"
+    r"можешь|скажи|расскажи|посмотри|найди|проверь|покажи|"
+    r"and|yes|no|why|what|how|where|when|who|which|could|can|tell)\b", re.I)
+# A capitalized human name at the end of a vocative is strong evidence of
+# someone else being addressed. The explicit Cubie test takes precedence.
+OTHER_VOCATIVE = re.compile(r",\s*(?:[А-ЯЁ][а-яё]{2,19}|[A-Z][a-z]{2,19})[.!?]?\s*$")
+READ_ONLY = {"current_local_time", "weather_info", "enhanced_weather_info", "internet_search", "list_web_search_reports",
              "get_web_search_report", "list_wizard_reports", "get_wizard_report", "wise_wizard"}
 
 
@@ -129,6 +136,7 @@ class AddressGate:
     def conversational(self):
         return self.explicit() or (self.serial == self.previous_answered_serial + 1
             and time.monotonic() - self.previous_answered_at < 30
+            and not OTHER_VOCATIVE.search(self.text.strip())
             and bool(FOLLOWUP.search(self.text.strip())))
 
     def answered(self, serial):
@@ -141,8 +149,8 @@ class AddressGate:
         # require explicit direct address; an ambiguous request is never run.
         q, latest = normalize(quote), normalize(self.text)
         # The Responses transcript can concatenate several turns. For the pure
-        # local clock only, accept an exact addressed suffix, never a prior request.
-        if name == "current_local_time" and latest and self.explicit() and q.endswith(" " + latest):
+        # read-only query, accept an exact addressed suffix, never a prior request.
+        if name in READ_ONLY and latest and self.conversational() and q.endswith(" " + latest):
             return True
         if not q or not latest or not (q == latest or (len(q.split()) >= 3 and
                 (latest.startswith(q + " ") or q.startswith(latest + " ")))):
@@ -223,6 +231,7 @@ class OpenAILiveSession:
                 self.exchange = (self.gate.serial, self.gate.text, "")
                 self.gate.answered(self.gate.serial)
             if self.exchange and self.exchange[0] == self.gate.serial:
+                self.gate.answered(self.gate.serial)
                 self.exchange = (self.exchange[0], self.exchange[1], self.exchange[2] + delta)
 
     async def _execute_calls(self, ws, calls):
@@ -236,6 +245,7 @@ class OpenAILiveSession:
                 # Recheck the current turn at execution; a later utterance
                 # may have changed the request while the backend deliberated.
                 if not authorized or not isinstance(quote, str) or not self.gate.allow(item["name"], quote):
+                    logger.info("GPT-Live tool %s blocked by address check", item["name"])
                     result = {"error": "Request not clearly addressed to Cubie. Do not perform or claim the action; ask for a direct request if appropriate."}
                 elif item["name"] == "send_email_to_user" and not (self.last_exchange and
                     self.last_exchange[0] == self.gate.serial - 1 and
@@ -243,8 +253,10 @@ class OpenAILiveSession:
                     re.search(r"(?:письм|отправ|адрес|получател|email|recipient)", self.last_exchange[2], re.I)):
                     result = {"error": "Read back the draft and recipient, then obtain explicit confirmation addressed to Cubie before sending."}
                 else:
+                    logger.info("GPT-Live tool %s requested in addressed turn", item["name"])
                     response = await run_tool({"id": call_id, "name": item["name"], "args": args}, self.tools)
                     result = response["response"]
+                    logger.info("GPT-Live tool %s returned %s", item["name"], "error" if "error" in result else "result")
             except (ValueError, TypeError, KeyError):
                 result = {"error": "Invalid function arguments"}
             if self.closing:
@@ -377,6 +389,7 @@ class OpenAILiveSession:
                         await ws.send_json({"type": "session.close"})
                         return
                     await self.audio.start()
+                    logger.info("GPT-Live session started: model=%s voice=%s", self.config.get("openai_live_model", "gpt-live-1.2"), self.config.get("openai_live_voice", "ash"))
                     self.on_ready()
                     self.last_activity = time.monotonic()
                     sending = asyncio.create_task(self._send_audio(ws))
@@ -389,6 +402,10 @@ class OpenAILiveSession:
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     if idle in done:
                         logger.info("GPT-Live closed after %.0f seconds without speech", idle_seconds)
+                    elif stopped in done:
+                        logger.info("GPT-Live stopped by button")
+                    elif timer in done:
+                        logger.info("GPT-Live reached session time limit")
                     for task in (sending, receiving):
                         if task in done:
                             task.result()
