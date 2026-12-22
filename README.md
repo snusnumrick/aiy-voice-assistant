@@ -561,9 +561,11 @@ minutes total by default; both are configurable (0 disables the idle timeout). U
 existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). For this initial
 mode, GPT-Live receives the ordinary system prompt and saved facts, and delegates to
 its configured Responses backend (`gpt-6-luna` by default). The same registered
-Cubie tools and memory processors are available. Tool actions require a clearly
-addressed request; for side effects explicitly address Cubie. Only clearly addressed
-exchanges are passed into ordinary memory; nearby conversations are not saved.
+Cubie tools and memory processors are available. GPT-Live and its delegated
+model decide who is addressed, without wake-word or question-word matching.
+Potentially consequential actions still need a fresh request and normal approval.
+Only exchanges to which the voice model actually responds enter ordinary memory;
+ignored nearby conversations are not saved.
 `store` is false. The assistant is instructed to ignore side conversations. Both
 Live providers can call `current_local_time` whenever actual current time is needed. This is not proof of perfect speaker
 recognition, so test in the actual room. Set `live_provider` back to `gemini`

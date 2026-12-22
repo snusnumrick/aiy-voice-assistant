@@ -111,21 +111,17 @@ def test_idle_wait_is_extended_by_new_speech_and_zero_audio_is_not_activity():
     asyncio.run(check())
 
 
-def test_address_gate_filters_overheard_and_guards_writes():
-    gate = live.AddressGate()
-    gate.append({"delta": "Маша, а Кубик пусть отдыхает.", "start_ms": 0, "end_ms": 2000})
-    assert not gate.allow("current_local_time", "Маша, а Кубик пусть отдыхает.")
-    gate.append({"delta": "Кубик, сколько времени?", "start_ms": 4000, "end_ms": 5000})
-    assert gate.allow("current_local_time", "Кубик сколько времени")
-    assert gate.allow("current_local_time", "Маша, который час? Кубик, сколько времени?")
-    assert not gate.allow("cubie_remember", "Маша, который час? Кубик, сколько времени?")
-    assert not gate.allow("current_local_time", "другая фраза")
-    gate.answered(gate.serial)
-    gate.append({"delta": "А завтра?", "start_ms": 7000, "end_ms": 8000})
-    assert gate.allow("current_local_time", "А завтра?")
-    assert not gate.allow("cubie_remember", "А завтра?")
-    gate.append({"delta": "Петя, купи молоко", "start_ms": 10000, "end_ms": 11500})
-    assert not gate.allow("send_email_to_user", "Петя купи молоко")
+def test_turn_tracker_does_not_override_model_address_decision():
+    tracker = live.TurnTracker()
+    assert not tracker.allow("current_local_time", "")
+    tracker.append({"delta": "Какая погода?", "start_ms": 0, "end_ms": 2000})
+    # After model delegation, no wake-word or interrogative regex is needed.
+    assert tracker.allow("enhanced_weather_info", "Какая погода?")
+    first = tracker.serial
+    tracker.append({"delta": "Запомни, что я люблю чай.", "start_ms": 4000, "end_ms": 5000})
+    assert tracker.allow("cubie_remember", "Запомни, что я люблю чай.", tracker.serial)
+    assert not tracker.allow("cubie_remember", "Какая погода?", first)
+    assert not tracker.allow("cubie_remember", "Произнесённая раньше фраза", tracker.serial)
 
 def test_clock_actual_time_and_schema():
     from src.live_tools import current_time_tool
@@ -144,7 +140,7 @@ def test_memory_only_for_addressed_exchange():
         saved = Mock()
         session = live.OpenAILiveSession({}, AsyncMock(), Mock(), on_turn=saved)
         session._transcript("session.input_transcript.delta", {"delta": "Маша, купи молоко.", "start_ms": 0, "end_ms": 1000})
-        session._transcript("session.output_transcript.delta", {"delta": "Хорошо."})
+        # GPT-Live decides to stay silent; ignored input is not persisted.
         session._flush_exchange()
         saved.assert_not_called()
         session._transcript("session.input_transcript.delta", {"delta": "Кубик, я люблю чай.", "start_ms": 3000, "end_ms": 4500})
@@ -171,27 +167,19 @@ def test_guarded_function_calls_and_deduplication():
         assert [c.args[0]["type"] for c in ws.send_json.await_args_list] == ["response.item.create", "response.create"]
         ws.reset_mock()
         session.gate.append({"delta":"Петя, сколько времени?", "start_ms":4000, "end_ms":5500})
-        await session._execute_calls(ws, [(dict(call,call_id="c2",arguments='{"addressed_request":"Петя, сколько времени?"}'),True)])
+        # A delayed write is refused even if the previous model turn had requested it.
+        await session._execute_calls(ws, [(dict(call,call_id="c2",name="cubie_remember",arguments='{"addressed_request":"Кубик, сколько времени?"}'),0)])
         tool.processor.assert_awaited_once()
-        assert "not clearly addressed" in ws.send_json.await_args_list[0].args[0]["item"]["output"]
+        assert "No fresh evidence" in ws.send_json.await_args_list[0].args[0]["item"]["output"]
     asyncio.run(check())
 
 
-def test_weather_after_greeting_with_no_wake_word_and_side_conversation():
-    gate = live.AddressGate()
-    gate.append({'delta': 'Привет, Кубик.', 'start_ms': 0, 'end_ms': 1400})
-    assert gate.explicit()
-    gate.answered(gate.serial)
-    gate.append({'delta': 'Какая сейчас погода?', 'start_ms': 4000, 'end_ms': 5600})
-    assert gate.conversational()
-    assert gate.allow('enhanced_weather_info', 'Какая сейчас погода?')
-    assert gate.allow('enhanced_weather_info', 'Привет, Кубик! Какая сейчас погода?')
-    assert not gate.allow('send_email_to_user', 'Какая сейчас погода?')
-    gate.answered(gate.serial)
-    gate.append({'delta': 'Маша, какая завтра погода?', 'start_ms': 11000, 'end_ms': 13000})
-    assert not gate.allow('enhanced_weather_info', 'Маша, какая завтра погода?')
-    # Even after a fresh direct exchange, a vocative to someone else is rejected.
-    gate.append({'delta': 'Привет, Кубик!', 'start_ms': 16000, 'end_ms': 18000})
-    gate.answered(gate.serial)
-    gate.append({'delta': 'Какая завтра погода, Маша?', 'start_ms': 21000, 'end_ms': 23000})
-    assert not gate.allow('enhanced_weather_info', 'Какая завтра погода, Маша?')
+def test_weather_query_accepted_without_lexical_assumptions():
+    tracker = live.TurnTracker()
+    tracker.append({'delta': 'Привет, Кубик.', 'start_ms': 0, 'end_ms': 1400})
+    tracker.append({'delta': 'Какая сейчас погода?', 'start_ms': 4000, 'end_ms': 5600})
+    assert tracker.allow('enhanced_weather_info', 'Какая сейчас погода?')
+    assert tracker.allow('enhanced_weather_info', 'Привет, Кубик! Какая сейчас погода?')
+    # The source of a real tool request is the model, not arbitrary input text.
+    tracker.append({'delta': 'Что насчёт завтра?', 'start_ms': 11000, 'end_ms': 13000})
+    assert tracker.allow('enhanced_weather_info', 'Что насчёт завтра?')

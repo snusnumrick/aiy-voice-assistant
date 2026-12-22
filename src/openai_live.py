@@ -89,35 +89,23 @@ def build_session(config, context="", tools=()):
     return payload
 
 
-# Conservative local check in addition to the model's semantic address decision.
-# Names mentioned in the third person do not satisfy the vocative form.
-NAME = r"(?:кубик|cubie|cubic)"
-DIRECT = re.compile(r"(?:^|^привет[, ]+|^слушай[, ]+|^эй[, ]+)" + NAME +
-    r"(?:[.,:!?]|\s+(?:скажи|расскажи|напомни|запомни|помоги|можешь|как|что|сколько|который|найди|проверь|покажи|включи|выключи|поставь|отправь|ты|пожалуйста|давай|где|когда|почему|hello|please|what|can|tell)\b|$)", re.I)
-END_DIRECT = re.compile(r",\s*" + NAME + r"[.!?]?\s*$", re.I)
-FOLLOWUP = re.compile(
-    r"^(?:а|и|ещ[её]|да|нет|тогда|теперь|почему|подробнее|повтори|запомни|"
-    r"как|какая|какой|какое|какие|какую|сколько|что|где|когда|кто|который|зачем|"
-    r"можешь|скажи|расскажи|посмотри|найди|проверь|покажи|"
-    r"and|yes|no|why|what|how|where|when|who|which|could|can|tell)\b", re.I)
-# A capitalized human name at the end of a vocative is strong evidence of
-# someone else being addressed. The explicit Cubie test takes precedence.
-OTHER_VOCATIVE = re.compile(r",\s*(?:[А-ЯЁ][а-яё]{2,19}|[A-Z][a-z]{2,19})[.!?]?\s*$")
-READ_ONLY = {"current_local_time", "weather_info", "enhanced_weather_info", "internet_search", "list_web_search_reports",
-             "get_web_search_report", "list_wizard_reports", "get_wizard_report", "wise_wizard"}
+# The voice model decides who is being addressed; no wake-name, grammar,
+# or question-word patterns decide whether it may respond. Local bookkeeping
+# only binds potentially consequential tools to the current request.
+READ_ONLY = {"current_local_time", "weather_info", "enhanced_weather_info", "internet_search",
+             "list_web_search_reports", "get_web_search_report", "list_wizard_reports",
+             "get_wizard_report", "wise_wizard"}
 
 
 def normalize(text):
     return " ".join(re.findall(r"[\w]+", text.casefold(), flags=re.UNICODE))
 
 
-class AddressGate:
+class TurnTracker:
     def __init__(self):
         self.serial = 0
         self.text = ""
         self.end_ms = None
-        self.previous_answered_serial = -1
-        self.previous_answered_at = 0.0
 
     def starts_new(self, event):
         return (self.end_ms is not None and event.get("start_ms", self.end_ms) - self.end_ms >= 850)
@@ -129,33 +117,26 @@ class AddressGate:
         self.text = (self.text + event.get("delta", ""))[-3000:]
         self.end_ms = event.get("end_ms", self.end_ms)
 
-    def explicit(self):
-        text = self.text.strip()
-        return bool(DIRECT.search(text) or END_DIRECT.search(text))
+    def has_speech(self):
+        return bool(normalize(self.text))
 
-    def conversational(self):
-        return self.explicit() or (self.serial == self.previous_answered_serial + 1
-            and time.monotonic() - self.previous_answered_at < 30
-            and not OTHER_VOCATIVE.search(self.text.strip())
-            and bool(FOLLOWUP.search(self.text.strip())))
-
-    def answered(self, serial):
-        self.previous_answered_serial = serial
-        self.previous_answered_at = time.monotonic()
-
-    def allow(self, name, quote):
-        # For read-only tools a clear follow-up in the immediately preceding
-        # assistant exchange is okay. For any write, memory or device action,
-        # require explicit direct address; an ambiguous request is never run.
-        q, latest = normalize(quote), normalize(self.text)
-        # The Responses transcript can concatenate several turns. For the pure
-        # read-only query, accept an exact addressed suffix, never a prior request.
-        if name in READ_ONLY and latest and self.conversational() and q.endswith(" " + latest):
-            return True
-        if not q or not latest or not (q == latest or (len(q.split()) >= 3 and
-                (latest.startswith(q + " ") or q.startswith(latest + " ")))):
+    def allow(self, name, quote, request_serial=None):
+        # The Live model and its Responses backend determined that the request
+        # was addressed to Cubie. Read-only data lookups need no additional
+        # lexical test. A write/action must still be for the current turn, not
+        # a stale request, and supported by the latest transcribed utterance.
+        if not self.has_speech():
             return False
-        return self.explicit() or (name in READ_ONLY and self.conversational())
+        if name in READ_ONLY:
+            return True
+        if request_serial is not None and self.serial != request_serial:
+            return False
+        q, latest = normalize(quote), normalize(self.text)
+        if not q:
+            return False
+        return (q == latest or (len(q.split()) >= 3 and
+                latest.startswith(q + " ")) or (len(latest.split()) >= 3 and
+                q.endswith(" " + latest)))
 
 
 class OpenAILiveSession:
@@ -169,7 +150,8 @@ class OpenAILiveSession:
         self.tools = {tool.name: tool for tool in tools}
         self.timezone = timezone
         self.on_turn = on_turn
-        self.gate = AddressGate()
+        self.gate = TurnTracker()
+        self.delegation_turns = {}
         self.exchange = None
         self.pending_calls = {}
         self.seen_calls = set()
@@ -227,15 +209,13 @@ class OpenAILiveSession:
             if self.exchange and self.exchange[0] == self.gate.serial:
                 self.exchange = (self.exchange[0], self.gate.text, self.exchange[2])
         elif delta:
-            if not self.exchange and self.gate.conversational():
+            if not self.exchange and self.gate.has_speech():
                 self.exchange = (self.gate.serial, self.gate.text, "")
-                self.gate.answered(self.gate.serial)
             if self.exchange and self.exchange[0] == self.gate.serial:
-                self.gate.answered(self.gate.serial)
                 self.exchange = (self.exchange[0], self.exchange[1], self.exchange[2] + delta)
 
     async def _execute_calls(self, ws, calls):
-        for item, authorized in calls:
+        for item, request_serial in calls:
             call_id = item["call_id"]
             try:
                 args = json.loads(item.get("arguments", "{}"))
@@ -244,9 +224,9 @@ class OpenAILiveSession:
                 quote = args.pop("addressed_request", "")
                 # Recheck the current turn at execution; a later utterance
                 # may have changed the request while the backend deliberated.
-                if not authorized or not isinstance(quote, str) or not self.gate.allow(item["name"], quote):
-                    logger.info("GPT-Live tool %s blocked by address check", item["name"])
-                    result = {"error": "Request not clearly addressed to Cubie. Do not perform or claim the action; ask for a direct request if appropriate."}
+                if not isinstance(quote, str) or not self.gate.allow(item["name"], quote, request_serial):
+                    logger.info("GPT-Live tool %s blocked: no fresh request evidence", item["name"])
+                    result = {"error": "No fresh evidence for this tool action. Ask the user to repeat or confirm the current request; do not claim success."}
                 elif item["name"] == "send_email_to_user" and not (self.last_exchange and
                     self.last_exchange[0] == self.gate.serial - 1 and
                     re.search(r"\b(?:да|подтверждаю|отправляй|confirm|yes)\b", self.gate.text, re.I) and
@@ -275,7 +255,7 @@ class OpenAILiveSession:
             if item.get("type") == "function_call" and item.get("call_id") not in self.seen_calls:
                 self.seen_calls.add(item["call_id"])
                 self.pending_calls.setdefault(e.get("response_id") or event.get("delegation_id"), []).append(
-                    (item, self.gate.explicit() or self.gate.conversational()))
+                    (item, self.delegation_turns.get(event.get("delegation_id"), self.gate.serial)))
         elif kind == "response.completed":
             response = e.get("response", {})
             calls = self.pending_calls.pop(response.get("id"), [])
@@ -323,6 +303,7 @@ class OpenAILiveSession:
                 # Suppress automatic tool filler. The Responses stream
                 # supplies calls; no actions for client-only experimental mode.
                 if event.get("delegation", {}).get("target") == "responses":
+                    self.delegation_turns[event["delegation"]["id"]] = self.gate.serial
                     self.backend_active = True
                     # Responses delegation IDs cannot be used as client IDs.
                     await ws.send_json({"type": "session.thinking.append",
@@ -341,7 +322,7 @@ class OpenAILiveSession:
             elif kind == "error":
                 error = event.get("error", {})
                 raise RuntimeError("OpenAI Live session error: " + str(error.get("code", "unknown")))
-            # Only a verified addressed exchange is passed to the regular memory.
+            # Only a turn to which the model chose to reply is passed to the regular memory.
 
     async def _wait_for_idle(self, seconds):
         if seconds <= 0:
