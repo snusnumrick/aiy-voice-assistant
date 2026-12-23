@@ -54,6 +54,27 @@ def test_continuous_silence_does_not_open_output_or_keep_mic_muted():
     asyncio.run(check())
 
 
+def test_openai_output_gain_and_peak_protection():
+    import audioop
+    async def check():
+        audio = AsyncMock()
+        session = live.OpenAILiveSession({"openai_live_output_gain_db": 10.7}, audio, Mock())
+        quiet = (1000).to_bytes(2, "little", signed=True) * 240
+        await session._play(quiet)
+        gained = audio.play.call_args.args[0]
+        assert 3420 < audioop.max(gained, 2) < 3440
+        loud = (30000).to_bytes(2, "little", signed=True) * 240
+        await session._play(loud)
+        protected = audio.play.call_args.args[0]
+        assert 27500 < audioop.max(protected, 2) < 27600
+        assert len(protected) == len(loud)
+        audio.read.assert_not_awaited()
+        for bad in (float("nan"), 19, -13):
+            with pytest.raises(ValueError):
+                live.OpenAILiveSession({"openai_live_output_gain_db": bad}, AsyncMock(), Mock())
+    asyncio.run(check())
+
+
 def test_wire_and_stop(monkeypatch):
     async def check():
         stop = asyncio.Event()

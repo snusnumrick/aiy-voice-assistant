@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -203,6 +204,10 @@ class OpenAILiveSession:
         self.silent_samples = 0
         self.closed = asyncio.Event()
         self.last_activity = time.monotonic()
+        gain_db = float(config.get("openai_live_output_gain_db", 0.0))
+        if not math.isfinite(gain_db) or not -12 <= gain_db <= 18:
+            raise ValueError("openai_live_output_gain_db must be between -12 and +18 dB")
+        self.output_gain = 10 ** (gain_db / 20)
 
     async def _send_audio(self, ws):
         state = None
@@ -215,7 +220,8 @@ class OpenAILiveSession:
     async def _play(self, data):
         # GPT-Live sends continuous PCM even when silent. Opening aplay for its
         # zero buffers leaves the mic permanently muted in half-duplex mode.
-        if audioop.max(data, 2) == 0:
+        peak = audioop.max(data, 2)
+        if peak == 0:
             if self.output_sounding:
                 self.silent_samples += len(data) // 2
                 if self.silent_samples >= 12000:
@@ -227,6 +233,13 @@ class OpenAILiveSession:
         self.last_activity = time.monotonic()
         self.silent_samples = 0
         self.output_sounding = True
+        if self.output_gain != 1.0:
+            # Fixed playback gain with per-buffer peak protection at -1.5 dBFS.
+            # Do not amplify microphone input or open the player for silence.
+            # The cap only attenuates unusually loud buffers, preventing clipping.
+            ceiling = 32767 * 10 ** (-1.5 / 20)
+            factor = min(self.output_gain, ceiling / peak)
+            data = audioop.mul(data, 2, factor)
         await self.audio.play(data)
 
     def _flush_exchange(self):

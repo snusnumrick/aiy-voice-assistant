@@ -561,7 +561,9 @@ minutes total by default; both are configurable (0 disables the idle timeout). U
 existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). To use an original prompt-generated
 voice, set `openai_live_voice` to its saved `voice_...` ID and
 `openai_live_voice_description` to the original description plus desired delivery.
-Built-in voice names such as `ash` continue to work. For this initial
+Built-in voice names such as `ash` continue to work. `openai_live_output_gain_db`
+(default 0) adjusts only GPT-Live speaker output, with a peak ceiling for nonzero gain;
+ordinary TTS, Gemini, microphone input and device volume are unchanged. For this initial
 mode, GPT-Live receives the ordinary system prompt and saved facts, and delegates to
 its configured Responses backend (`gpt-6-luna` by default). The same registered
 Cubie tools and memory processors are available. GPT-Live and its delegated
