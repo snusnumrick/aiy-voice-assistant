@@ -13,6 +13,7 @@ import queue
 import re
 import shutil
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
@@ -44,6 +45,48 @@ from src.tools import (
 from src.tts_engine import TTSEngine
 
 logger = logging.getLogger(__name__)
+
+
+class LiveTapEdges:
+    """Capture debounced GPIO timestamps independently of slow audio polling."""
+
+    def __init__(self, button, window):
+        self.button = button
+        self.window = window
+        self.enabled = bool(window and hasattr(type(button), "when_pressed")
+                            and hasattr(type(button), "when_released"))
+        self.lock = threading.Lock()
+        self.pressed_at = None
+        self.released_at = None
+
+    def pressed(self):
+        with self.lock:
+            self.pressed_at = time.monotonic()
+            self.released_at = None
+
+    def released(self):
+        with self.lock:
+            if self.pressed_at is not None:
+                self.released_at = time.monotonic()
+
+    def snapshot(self):
+        with self.lock:
+            if self.pressed_at is not None:
+                if self.released_at is not None:
+                    return self.released_at - self.pressed_at, False
+                return None, time.monotonic() - self.pressed_at < self.window
+            return None, False
+
+    def __enter__(self):
+        if self.enabled:
+            self.button.when_pressed = self.pressed
+            self.button.when_released = self.released
+        return self
+
+    def __exit__(self, *_args):
+        if self.enabled:
+            self.button.when_pressed = None
+            self.button.when_released = None
 
 
 async def _cancel_task(task: asyncio.Task) -> None:
@@ -1434,6 +1477,13 @@ class SpeechTranscriber:
                    contain speaker and emotion context for the conversation model.
         """
 
+        self.live_requested = False
+        tap_window = (
+            float(self.config.get("gemini_live_tap_seconds", 0.35))
+            if self.config.get("gemini_live_enabled", False) is True else 0
+        )
+        press_started = None
+        tap_edges = LiveTapEdges(self.button, tap_window)
         chunks_deque = deque()
         status = RecordingStatus.NOT_STARTED
         prebuffer_chunks_to_skip = 0
@@ -1450,7 +1500,7 @@ class SpeechTranscriber:
 
         async def generate_audio_chunks():
             nonlocal status, chunks_deque, player_process, prebuffer_chunks_to_skip
-            nonlocal last_button_state
+            nonlocal last_button_state, press_started
 
             audio_format = AudioFormat(
                 sample_rate_hz=self.audio_sample_rate,
@@ -1556,16 +1606,40 @@ class SpeechTranscriber:
                     ):
                         chunks_deque.popleft()
 
+                waiting_on_tap = False
+                if tap_edges.enabled and status in (RecordingStatus.NOT_STARTED, RecordingStatus.STARTED):
+                    duration, waiting_on_tap = tap_edges.snapshot()
+                    if duration is not None and 0 <= duration <= tap_window:
+                        stop_playing()
+                        logger.info("Live tap detected: GPIO held %.3fs", duration)
+                        self.live_requested = True
+                        recorder.done()
+                        return
+
                 if (
                     status == RecordingStatus.NOT_STARTED
                     and button_state == ButtonState.PRESSED
                 ):
                     stop_playing()
                     start_listening()
+                    press_started = time.monotonic() if not tap_edges.enabled else None
                     prebuffer_chunks_to_skip = len(chunks_deque)
                     logger.info(f"{len(chunks_deque)} audio chunks buffered")
                     status = RecordingStatus.STARTED
                     continue
+
+                if tap_edges.enabled and status == RecordingStatus.STARTED and waiting_on_tap:
+                    continue
+
+                if tap_window and status == RecordingStatus.STARTED and press_started is not None:
+                    if time.monotonic() - press_started < tap_window:
+                        if button_state == ButtonState.DEPRESSED:
+                            self.live_requested = True
+                            recorder.done()
+                            return
+                        continue
+                    # A long hold is the original STT path, with the buffered audio intact.
+                    press_started = None
 
                 if not chunks_deque:
                     logger.debug("No audio chunk available")
@@ -1598,10 +1672,14 @@ class SpeechTranscriber:
             audio_generator = generate_audio_chunks()
 
             first_stt_chunk = None
-            async for chunk in audio_generator:
-                if status != RecordingStatus.NOT_STARTED:
-                    first_stt_chunk = chunk
-                    break
+            with tap_edges:
+                async for chunk in audio_generator:
+                    if status != RecordingStatus.NOT_STARTED:
+                        first_stt_chunk = chunk
+                        break
+
+            if self.live_requested:
+                return "", ""
 
             if status == RecordingStatus.NOT_STARTED:
                 recorder_process = getattr(recorder, "_process", None)

@@ -496,6 +496,107 @@ Once the assistant is running, here's how to interact with it:
 
 5. **Interrupting the Assistant:**
    - If you need to interrupt the assistant's response, simply press the button again.
+
+### Gemini Live (alternate provider and automatic fallback)
+
+Live is enabled in the shared configuration. To select Gemini instead of GPT-Live,
+add these overrides to the Pi's untracked `user.json` and restart Cubie:
+
+```json
+{
+  "gemini_live_enabled": true,
+  "live_provider": "gemini",
+  "gemini_live_voice": "Charon",
+  "gemini_live_thinking_level": "low"
+}
+```
+
+- Tap and release the button in under about 0.35 s to start. When the microphone
+  is connected to Gemini, the LED is solid blue. Tap again to end the session.
+  If you hold the button instead, Cubie uses its existing push-to-talk engine.
+  The historical `gemini_live_enabled` flag enables or disables Live for either
+  provider; setting it to `false` restores push-to-talk for every press.
+- Set `gemini_live_voice` to another Gemini Live preset if desired. Model
+  defaults to `gemini-live-1`; the key is read from `GEMINI_LIVE_API_KEY` or,
+  if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
+- Cubie's shared configuration selects `low` reasoning for Gemini Live 1 or Gemini 4 Live. With `low`, `medium`, or
+  `high`, Cubie suppresses intermediate spoken updates and plays only the final
+  reply; that trades a longer wait for a more considered answer. Set `minimal`
+  to return to the fast streaming reply mode. This setting does not affect
+  push-to-talk or alternate Live models.
+- Each new Live session sends Cubie's regular system prompt to Google,
+  including its saved facts, temporary facts, and learned rules, along with the
+  time context, without the text-to-speech engine's markup and filler
+  instructions. Legacy conversation transcripts are not sent as session history.
+  Microphone audio and tool results also go to Google while Live is on.
+- Live can save facts and standing instructions directly to Cubie's existing
+  memory files without speaking markup. Live transcripts join the regular
+  conversation history and are available to the existing nightly memory pass.
+- Live uses the existing registered Cubie tools and their configured providers;
+  if the legacy LLM uses its built-in search, Live uses Cubie's web-search tool.
+- By default the mic sends silence while Cubie speaks, avoiding echo on the
+  built-in speaker. With an echo-controlled setup, set
+  `gemini_live_full_duplex` to `true` to interrupt replies by speaking.
+- Google can end a session for errors or limits. Cubie attempts session
+  resumption when Google provides a handle and otherwise returns to idle.
+  Do not confirm the feature works on hardware until both ALSA devices and
+  the LED have been tested on the Pi.
+
+### GPT-Live 1.2 (default addressee-aware Live provider)
+
+The following settings are enabled in `config.json` by default; override them
+in the Pi's untracked `user.json` if needed:
+
+```json
+{
+  "gemini_live_enabled": true,
+  "live_provider": "openai",
+  "openai_live_speech_eagerness": "low",
+  "openai_live_backend_reasoning_effort": "high",
+  "openai_live_max_seconds": 300,
+  "openai_live_idle_seconds": 60
+}
+```
+
+A short press (measured on the debounced button edges) starts Live; long holds retain
+push-to-talk. The blue LED blinks while connecting and goes solid when ready. Press
+again or say goodbye to Cubie (for example, “Кубик, пока!”) to stop Live and return
+to button mode. The farewell closes the session immediately rather than generating
+another spoken turn. The active LED
+indicates that microphone audio is being sent to the selected Live provider; decline to enable this
+mode around anyone who has not agreed. It does not automatically listen outside
+an explicitly started session. It ends after 60 seconds without speech or five
+minutes total by default; both are configurable (0 disables the idle timeout). Use the
+existing `OPENAI_API_KEY` (or `OPENAI_LIVE_API_KEY` override). To use an original prompt-generated
+voice, set `openai_live_voice` to its saved `voice_...` ID and
+`openai_live_voice_description` to the original description plus desired delivery.
+Built-in voice names such as `ash` continue to work. `openai_live_output_gain_db`
+(default 0) adjusts only GPT-Live speaker output, with a peak ceiling for nonzero gain;
+ordinary TTS, Gemini, microphone input and device volume are unchanged. GPT-Live receives the ordinary system prompt and saved facts, and delegates to
+its configured Responses backend (`gpt-6-luna` by default). Set
+`openai_live_backend_reasoning_effort` to `none`, `low`, `medium`, `high` (default),
+`xhigh`, or `max`. This applies only to delegated backend requests, not direct speech
+or Gemini. The same registered
+Cubie tools and memory processors are available. GPT-Live and its delegated
+model decide who is addressed, without wake-word or question-word matching.
+Potentially consequential actions still need a fresh request and normal approval.
+Only exchanges to which the voice model actually responds enter ordinary memory;
+ignored nearby conversations are not saved.
+`store` is false. The assistant is instructed to ignore side conversations. Both
+Live providers can call `current_local_time` whenever actual current time is needed. This is not proof of perfect speaker
+recognition, so test in the actual room. Set `live_provider` back to `gemini`
+to restore Gemini Live; ordinary push-to-talk is unchanged. Half-duplex remains
+the default to avoid speaker echo.
+
+Before opening the microphone GPT-Live must accept the session. If OpenAI refuses
+with HTTP 429 or a credit, usage or spend-limit error, Cubie starts a new Gemini
+Live session using the existing Gemini configuration; a stopped session never
+restarts. A mid-session quota error also falls back without replaying audio or
+tool calls. There is no documented prepaid balance query for a project key.
+Configure a project/key hard spending limit in the API platform if a reserve is
+needed; no extra paid request is made just to check the balance. The next Live
+activation tries OpenAI again.
+
    - This will stop the current playback and allow you to speak.
 
 6. **Continuous Interaction:**

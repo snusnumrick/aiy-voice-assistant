@@ -51,6 +51,38 @@ class _ToolProvenanceStreamingModel(_StreamingModel):
 
 
 class TestConversationManagerBuffer(unittest.IsolatedAsyncioTestCase):
+    async def test_nightly_pass_can_form_memories_from_live_transcripts(self):
+        requests = []
+
+        class Model(_StreamingModel):
+            async def get_response_async(self, messages):
+                requests.append(list(messages))
+                async for chunk in super().get_response_async(messages):
+                    yield chunk
+
+        with (
+            patch("src.conversation_manager.WebSearcher"),
+            patch("src.conversation_manager.ClaudeAIModel"),
+            patch("src.conversation_manager.get_tool_usage_stats", return_value=None),
+            patch("src.conversation_manager.ReminderManager"),
+            patch("src.conversation_manager.glob.glob", return_value=[]),
+            patch.object(ConversationManager, "load_facts", return_value=[]),
+            patch.object(ConversationManager, "load_rules", return_value=[]),
+            patch.object(ConversationManager, "save_facts") as save_facts,
+            patch.object(ConversationManager, "_process_facts"),
+            patch.object(ConversationManager, "_process_rules"),
+        ):
+            manager = ConversationManager(
+                self._config(), Model(["$remember: Likes bird photography.$"]), timezone="UTC"
+            )
+            manager.record_live_turn("I like bird photography.", "What birds do you photograph?")
+            await manager.process_and_clean()
+            self.assertEqual(requests[0][1]["content"], "I like bird photography.")
+            self.assertEqual(requests[0][2]["content"], "What birds do you photograph?")
+            save_facts.assert_called_once_with(manager.facts)
+            self.assertIn("Likes bird photography.", manager.get_system_prompt())
+            self.assertEqual(len(manager.message_history), 1)
+
     async def test_mixed_language_pause_tags_survive_every_stream_split(self):
         response = "$lang: ru$ Первое. <[small]> Второе. $lang: en$ First. <[large]> Second."
         chunkings = [[response[:cut], response[cut:]] for cut in range(len(response) + 1)] + [list(response)]

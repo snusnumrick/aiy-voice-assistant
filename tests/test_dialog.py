@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, mock_open, patch
+from types import SimpleNamespace
 
 # Import and use the custom mock_aiy
 from mock_aiy import mock_aiy
@@ -42,6 +43,188 @@ from src.tts_engine import ElevenLabsTTSEngine, Language, Tone, TTSEngine, Yande
 
 
 class TestDialogModule(unittest.IsolatedAsyncioTestCase):
+    async def test_live_click_turns_off_led_and_restores_button(self):
+        manager = DialogManager.__new__(DialogManager)
+        manager.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        manager.leds = Mock()
+        manager.config = {}
+        manager.response_player = Mock()
+        manager.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+        manager.conversation_manager = SimpleNamespace(
+            enabled_tools=[SimpleNamespace(name="internet_search")],
+            get_system_prompt=lambda **kwargs: "You are Cubie.",
+            store_live_memory=Mock(),
+            record_live_turn=Mock(),
+        )
+
+        async def live_run(stop):
+            self.assertTrue(callable(manager.button.when_pressed))
+            manager.button.when_pressed()
+            await asyncio.wait_for(stop.wait(), 0.5)
+
+        with patch("src.dialog.GeminiLiveSession") as live:
+            live.return_value.run = live_run
+            await manager.run_gemini_live()
+
+        self.assertIsNone(manager.button.when_pressed)
+        self.assertEqual(manager.leds.update.call_count, 3)
+
+    async def test_voice_exit_tool_stops_both_live_providers(self):
+        from src.gemini_live import run_tool
+        for provider in ("openai", "gemini"):
+            dialog = DialogManager.__new__(DialogManager)
+            dialog.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+            dialog.leds = Mock()
+            dialog.config = {"live_provider": provider}
+            dialog.response_player = Mock()
+            dialog.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+            dialog.conversation_manager = SimpleNamespace(
+                enabled_tools=[SimpleNamespace(name="internet_search")],
+                get_system_prompt=lambda **kwargs: "You are Cubie.",
+                store_live_memory=Mock(), record_live_turn=Mock(),
+            )
+            with patch("src.dialog.OpenAILiveSession") as primary, patch("src.dialog.GeminiLiveSession") as fallback:
+                target = primary if provider == "openai" else fallback
+                async def voice_stop(stop):
+                    tools = target.call_args.kwargs["tools"] if provider == "openai" else target.call_args.args[1]
+                    bye = next(t for t in tools if t.name == "end_live_session")
+                    self.assertFalse(stop.is_set())
+                    result = await run_tool({"id":"bye", "name":"end_live_session", "args":{}}, {bye.name: bye})
+                    self.assertIn("result", result["response"])
+                    self.assertTrue(stop.is_set())
+                target.return_value.run = voice_stop
+                await dialog.run_gemini_live()
+                self.assertIsNone(dialog.button.when_pressed)
+
+    async def test_openai_unavailable_uses_gemini_without_replaying(self):
+        from src.openai_live import OpenAILiveUnavailable
+
+        for stopped in (False, True):
+            dialog = DialogManager.__new__(DialogManager)
+            dialog.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+            dialog.leds = Mock()
+            dialog.config = {"live_provider": "openai", "gemini_live_voice": "existing-voice"}
+            dialog.response_player = Mock()
+            dialog.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+            dialog.conversation_manager = SimpleNamespace(
+                enabled_tools=[SimpleNamespace(name="internet_search")],
+                get_system_prompt=lambda **kwargs: "You are Cubie. Saved fact.",
+                store_live_memory=Mock(), record_live_turn=Mock(),
+            )
+
+            async def unavailable(stop):
+                if stopped:
+                    stop.set()
+                raise OpenAILiveUnavailable("credit_balance_exhausted")
+
+            with patch("src.dialog.OpenAILiveSession") as primary, patch("src.dialog.GeminiLiveSession") as fallback:
+                primary.return_value.run = AsyncMock(side_effect=unavailable)
+                fallback.return_value.run = AsyncMock()
+                await dialog.run_gemini_live()
+                primary.return_value.run.assert_awaited_once()
+                if stopped:
+                    fallback.assert_not_called()
+                else:
+                    fallback.return_value.run.assert_awaited_once_with(primary.return_value.run.call_args.args[0])
+                    config, tools, audio, instructions, _ = fallback.call_args.args
+                    self.assertEqual(config["gemini_live_voice"], "existing-voice")
+                    self.assertEqual(config["live_provider"], "openai")
+                    self.assertIn("Saved fact.", instructions)
+                    self.assertEqual({tool.name for tool in tools}, {tool.name for tool in primary.call_args.kwargs["tools"]})
+                    self.assertIsNot(audio, primary.call_args.args[1])
+                self.assertIsNone(dialog.button.when_pressed)
+
+    async def test_live_setup_uses_current_regular_prompt_with_memories(self):
+        from src.conversation_manager import ConversationManager
+        from src.gemini_live import build_setup, run_tool
+
+        config = {"system_prompt": "Configured Cubie persona."}
+        dialog = DialogManager.__new__(DialogManager)
+        dialog.config = config
+        dialog.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        dialog.leds = Mock()
+        dialog.response_player = Mock()
+        dialog.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+        with (
+            patch("src.conversation_manager.WebSearcher"),
+            patch("src.conversation_manager.ClaudeAIModel"),
+            patch("src.conversation_manager.get_tool_usage_stats", return_value=None),
+            patch("src.conversation_manager.get_current_datetime_english", return_value="Test time."),
+            patch.object(ConversationManager, "load_facts", return_value=["Saved fact."]),
+            patch.object(ConversationManager, "load_rules", return_value=["Saved rule."]),
+        ):
+            search_tool = SimpleNamespace(
+                name="internet_search", description="Search the web", parameters=[], required=[],
+                rule_instructions={
+                    "russian": "Перед поиском скажи $tool_filler: Сейчас поищу$.",
+                    "english": "Before searching say $tool_filler: Let me search$.",
+                },
+            )
+            ordinary_tool = SimpleNamespace(
+                name="example_tool", description="An example", parameters=[], required=[],
+                rule_instructions={
+                    "russian": "Ordinary tool instruction.",
+                    "english": "Ordinary tool instruction.",
+                },
+            )
+            manager = ConversationManager(
+                config, Mock(), "UTC", enabled_tools=[search_tool, ordinary_tool]
+            )
+            dialog.conversation_manager = manager
+            for language, fact in (
+                ("ru", "First temporary fact."), ("en", "Updated temporary fact.")
+            ):
+                manager.optimize_prompt_internal_language = language
+                manager.ephemeral_facts = [fact]
+                regular_prompt = manager.get_system_prompt()
+                expected = manager.get_system_prompt(native_audio=True)
+                with patch("src.dialog.GeminiLiveSession") as live:
+                    live.return_value.run = AsyncMock()
+                    await dialog.run_gemini_live()
+                live_config, live_tools, _, instructions, _ = live.call_args.args
+                sent = build_setup(live_config, live_tools, instructions)
+                prompt = sent["setup"]["systemInstruction"]["parts"][0]["text"]
+                self.assertEqual(prompt.split("\nIn Live mode,", 1)[0], expected)
+                self.assertIn("$tool_filler:", regular_prompt)
+                self.assertNotIn("$tool_filler", prompt)
+                self.assertNotIn("$lang:", prompt)
+                self.assertIn("Call tools silently", prompt)
+                self.assertIn("Ordinary tool instruction.", prompt)
+                self.assertEqual(manager.get_system_prompt(), regular_prompt)
+                for line in ("Test time.", "Configured Cubie persona.", "Saved fact.",
+                             "Saved rule.", fact):
+                    self.assertIn(line, prompt)
+                if fact.startswith("Updated"):
+                    self.assertNotIn("First temporary fact.", prompt)
+
+            tool_map = {tool.name: tool for tool in live_tools}
+            with (
+                patch.object(manager, "save_facts") as save_facts,
+                patch.object(manager, "save_rules") as save_rules,
+            ):
+                for call_id in ("1", "2"):
+                    result = await run_tool(
+                        {"id": call_id, "name": "cubie_remember", "args": {"text": "Loves maps."}},
+                        tool_map,
+                    )
+                    self.assertEqual(result["response"]["result"], "Saved.")
+                rule = "Use short examples."
+                result = await run_tool(
+                    {"id": "3", "name": "cubie_remember_rule", "args": {"text": rule}}, tool_map
+                )
+                self.assertEqual(result["response"]["result"], "Saved.")
+                save_facts.assert_called_once_with(manager.facts)
+                save_rules.assert_called_once_with(manager.rules)
+                self.assertIn("Loves maps.", manager.get_system_prompt())
+                self.assertIn(rule, manager.get_system_prompt())
+
+            on_turn = live.call_args.kwargs["on_turn"]
+            on_turn("We walked near the river.", "Sounds peaceful.")
+            self.assertEqual(list(manager.message_history)[-2:], [
+                {"role": "user", "content": "We walked near the river."},
+                {"role": "assistant", "content": "Sounds peaceful."},
+            ])
+
     def make_provider(self, provider="elevenlabs", model="eleven_multilingual_v2"):
         if provider == "yandex":
             engine = YandexTTSEngine.__new__(YandexTTSEngine)
