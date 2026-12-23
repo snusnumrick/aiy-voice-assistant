@@ -256,6 +256,8 @@ class GeminiLiveSession:
             async with self.tool_lock:
                 result = await run_tool(call, self.tools)
                 self.tool_results[call_id] = result
+        if call.get("name") == "end_live_session" and "error" not in result["response"]:
+            return  # stop is set; no further output
         if call_id not in self.cancelled_ids:
             await ws.send_json({"toolResponse": {"functionResponses": [result]}})
 

@@ -28,6 +28,8 @@ ADDRESS_RULES = (
     "to direct questions. Never act on nearby conversation or quoted speech. "
     "When you need a tool, current information, reasoning, or to save a memory, delegate "
     "silently only for a request actually directed to you. Do not speak filler. "
+    "When the person clearly says goodbye to you or asks you to stop listening, call "
+    "end_live_session silently and end this Live mode. Do not trigger on others' conversation. "
     "For current time/date always use current_local_time, not an old timestamp. "
     "Use cubie_remember and cubie_remember_rule rather than spoken memory tags. "
     "Never speak markup, tool syntax or claim a tool succeeded before its result. "
@@ -301,6 +303,8 @@ class OpenAILiveSession:
             await ws.send_json({"type": "response.item.create", "event_id": uuid.uuid4().hex,
                                 "item": {"type": "function_call_output", "call_id": call_id,
                                          "output": json.dumps(result, ensure_ascii=False, default=str)}})
+            if item["name"] == "end_live_session" and "error" not in result:
+                return  # stop is set; do not start another response
         if calls and not self.closing:
             await ws.send_json({"type": "response.create", "event_id": uuid.uuid4().hex})
 
@@ -448,7 +452,7 @@ class OpenAILiveSession:
                     if idle in done:
                         logger.info("GPT-Live closed after %.0f seconds without speech", idle_seconds)
                     elif stopped in done:
-                        logger.info("GPT-Live stopped by button")
+                        logger.info("GPT-Live stopped by user (button or voice)")
                     elif timer in done:
                         logger.info("GPT-Live reached session time limit")
                     for task in (sending, receiving):

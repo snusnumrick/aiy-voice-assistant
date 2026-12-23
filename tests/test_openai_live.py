@@ -228,6 +228,27 @@ def test_guarded_function_calls_and_deduplication():
     asyncio.run(check())
 
 
+def test_voice_exit_requires_current_addressed_request():
+    from src.live_tools import end_live_session_tool
+    async def check():
+        stop = asyncio.Event()
+        session = live.OpenAILiveSession({}, AsyncMock(), Mock(), tools=[end_live_session_tool(stop)])
+        ws = AsyncMock()
+        session.gate.append({"delta": "Кубик, пока", "start_ms": 0, "end_ms": 1000})
+        serial = session.gate.serial
+        call = {"type": "function_call", "name": "end_live_session", "call_id": "bye",
+                "arguments": '{"addressed_request":"Кубик, пока"}'}
+        session.gate.append({"delta": "Маша, пошли", "start_ms": 3000, "end_ms": 4000})
+        await session._execute_calls(ws, [(call, serial)])
+        assert not stop.is_set()
+        session.gate.append({"delta": "Кубик, пока", "start_ms": 6000, "end_ms": 7000})
+        ws.reset_mock()
+        await session._execute_calls(ws, [(call, session.gate.serial)])
+        assert stop.is_set()
+        assert not any(c.args[0]["type"] == "response.create" for c in ws.send_json.await_args_list)
+    asyncio.run(check())
+
+
 def test_weather_query_accepted_without_lexical_assumptions():
     tracker = live.TurnTracker()
     tracker.append({'delta': 'Привет, Кубик.', 'start_ms': 0, 'end_ms': 1400})

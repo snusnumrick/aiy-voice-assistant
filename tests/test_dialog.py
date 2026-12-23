@@ -67,7 +67,34 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
             await manager.run_gemini_live()
 
         self.assertIsNone(manager.button.when_pressed)
-        manager.leds.update.assert_called_once()
+        self.assertEqual(manager.leds.update.call_count, 3)
+
+    async def test_voice_exit_tool_stops_both_live_providers(self):
+        from src.gemini_live import run_tool
+        for provider in ("openai", "gemini"):
+            dialog = DialogManager.__new__(DialogManager)
+            dialog.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+            dialog.leds = Mock()
+            dialog.config = {"live_provider": provider}
+            dialog.response_player = Mock()
+            dialog.transcriber = SimpleNamespace(check_and_schedule_tasks=AsyncMock())
+            dialog.conversation_manager = SimpleNamespace(
+                enabled_tools=[SimpleNamespace(name="internet_search")],
+                get_system_prompt=lambda **kwargs: "You are Cubie.",
+                store_live_memory=Mock(), record_live_turn=Mock(),
+            )
+            with patch("src.dialog.OpenAILiveSession") as primary, patch("src.dialog.GeminiLiveSession") as fallback:
+                target = primary if provider == "openai" else fallback
+                async def voice_stop(stop):
+                    tools = target.call_args.kwargs["tools"] if provider == "openai" else target.call_args.args[1]
+                    bye = next(t for t in tools if t.name == "end_live_session")
+                    self.assertFalse(stop.is_set())
+                    result = await run_tool({"id":"bye", "name":"end_live_session", "args":{}}, {bye.name: bye})
+                    self.assertIn("result", result["response"])
+                    self.assertTrue(stop.is_set())
+                target.return_value.run = voice_stop
+                await dialog.run_gemini_live()
+                self.assertIsNone(dialog.button.when_pressed)
 
     async def test_openai_unavailable_uses_gemini_without_replaying(self):
         from src.openai_live import OpenAILiveUnavailable

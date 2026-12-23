@@ -554,7 +554,11 @@ Set these overrides in the Pi's untracked `user.json`:
 }
 ```
 
-The same short press starts the trial and the next press stops it. The active LED
+A short press (measured on the debounced button edges) starts Live; long holds retain
+push-to-talk. The blue LED blinks while connecting and goes solid when ready. Press
+again or say goodbye to Cubie (for example, “Кубик, пока!”) to stop Live and return
+to button mode. The farewell closes the session immediately rather than generating
+another spoken turn. The active LED
 indicates that microphone audio is being sent to the selected Live provider; decline to enable this
 mode around anyone who has not agreed. It does not automatically listen outside
 an explicitly started session. It ends after 60 seconds without speech or five
