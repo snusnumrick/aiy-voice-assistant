@@ -414,6 +414,7 @@ class OpenAILiveSession:
         headers = {"Authorization": "Bearer " + key,
                    "OpenAI-Safety-Identifier": hashlib.sha256(b"cubie-voice-device").hexdigest()}
         tasks = []
+        audio_closed = False
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=12)) as client:
                 async with client.ws_connect(ENDPOINT, headers=headers, heartbeat=20) as ws:
@@ -465,13 +466,16 @@ class OpenAILiveSession:
                     self.closing = True
                     clock.cancel()
                     await asyncio.gather(clock, return_exceptions=True)
-                    await self.audio.interrupt()
+                    await self.audio.close()
+                    audio_closed = True
                     if not receiving.done():
                         await ws.send_json({"type": "session.close"})
                         try:
-                            await asyncio.wait_for(self.closed.wait(), 5)
+                            # Do not keep the button mode waiting on a final
+                            # usage event after the user has explicitly stopped.
+                            await asyncio.wait_for(self.closed.wait(), 1 if stopped in done else 5)
                         except asyncio.TimeoutError:
-                            logger.warning("GPT-Live final close event not received")
+                            logger.info("GPT-Live closing WebSocket without final close event")
         except aiohttp.WSServerHandshakeError as exc:
             # aiohttp exposes status, not the rejected WebSocket response body.
             # 429 can mean billing limits or throttling; either warrants fallback.
@@ -488,4 +492,5 @@ class OpenAILiveSession:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             self._flush_exchange()
-            await self.audio.close()
+            if not audio_closed:
+                await self.audio.close()
