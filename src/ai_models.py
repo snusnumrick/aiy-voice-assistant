@@ -969,7 +969,7 @@ class ClaudeAIModel(AIModel):
             max_tokens (Optional[int]): The maximum number of tokens to generate.
             reasoning_effort (Optional[Union[str, ReasoningEffort]]): Preferred reasoning effort.
         """
-        self.model = model_id or config.get("claude_model", "claude-sonnet-4-5")
+        self.model = model_id or config.get("claude_model", "claude-sonnet-5-6")
 
         logging.info(f"Using model: {self.model}")
         self.max_tokens = max_tokens or config.get("max_tokens", 4096)

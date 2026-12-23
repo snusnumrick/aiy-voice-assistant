@@ -155,6 +155,17 @@ class TestAIModels(unittest.TestCase):
 
         asyncio.run(test_async())
 
+    def test_shipped_claude_model(self):
+        import json
+        from pathlib import Path
+        defaults = json.loads((Path(__file__).resolve().parents[1] / "config.json").read_text())
+        self.assertEqual(defaults["claude_model"], "claude-sonnet-5-6")
+
+    def test_claude_default_and_explicit_model_override(self):
+        self.assertEqual(ClaudeAIModel({}).model, "claude-sonnet-5-6")
+        self.assertEqual(ClaudeAIModel({"claude_model": "claude-sonnet-5-5"}).model, "claude-sonnet-5-5")
+        self.assertEqual(ClaudeAIModel({}, model_id="claude-sonnet-5-5").model, "claude-sonnet-5-5")
+
     @patch('requests.post')
     def test_claude_ai_model_uses_configured_reasoning_effort(self, mock_requests_post):
         mock_requests_post.return_value.content.decode.return_value = (
