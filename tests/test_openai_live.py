@@ -170,6 +170,25 @@ def test_clock_actual_time_and_schema():
     gemini = build_setup({}, [tool], "context")["setup"]
     assert gemini["tools"][0]["functionDeclarations"][0]["name"] == "current_local_time"
 
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "high", "xhigh", "max"])
+def test_luna_reasoning_effort(effort):
+    from src.live_tools import current_time_tool
+    tool = current_time_tool("America/Los_Angeles")
+    settings = live.build_session({"openai_live_backend_reasoning_effort": effort}, tools=[tool])["session"]
+    assert settings["delegation"]["responses"]["reasoning"] == {"effort": effort}
+    assert "reasoning" not in settings
+
+
+def test_luna_default_and_invalid_reasoning_effort():
+    from src.live_tools import current_time_tool
+    tool = current_time_tool("America/Los_Angeles")
+    settings = live.build_session({}, tools=[tool])["session"]
+    assert settings["delegation"]["responses"]["reasoning"] == {"effort": "high"}
+    assert "delegation" not in live.build_session({})["session"]
+    with pytest.raises(ValueError, match="openai_live_backend_reasoning_effort"):
+        live.build_session({"openai_live_backend_reasoning_effort": "bad"}, tools=[tool])
+
+
 def test_memory_only_for_addressed_exchange():
     async def check():
         saved = Mock()

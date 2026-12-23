@@ -7,6 +7,7 @@
     "openai_live_output_gain_db": 0.0,
     "openai_live_speech_eagerness": "low",
     "openai_live_backend_model": "gpt-6-luna",
+    "openai_live_backend_reasoning_effort": "high",
     "openai_live_max_seconds": 300,
     "openai_live_idle_seconds": 60,
     "openai_live_full_duplex": false,

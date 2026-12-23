@@ -548,6 +548,7 @@ Set these overrides in the Pi's untracked `user.json`:
   "gemini_live_enabled": true,
   "live_provider": "openai",
   "openai_live_speech_eagerness": "low",
+  "openai_live_backend_reasoning_effort": "high",
   "openai_live_max_seconds": 300,
   "openai_live_idle_seconds": 60
 }
@@ -565,7 +566,10 @@ Built-in voice names such as `ash` continue to work. `openai_live_output_gain_db
 (default 0) adjusts only GPT-Live speaker output, with a peak ceiling for nonzero gain;
 ordinary TTS, Gemini, microphone input and device volume are unchanged. For this initial
 mode, GPT-Live receives the ordinary system prompt and saved facts, and delegates to
-its configured Responses backend (`gpt-6-luna` by default). The same registered
+its configured Responses backend (`gpt-6-luna` by default). Set
+`openai_live_backend_reasoning_effort` to `none`, `low`, `medium`, `high` (default),
+`xhigh`, or `max`. This applies only to delegated backend requests, not direct speech
+or Gemini. The same registered
 Cubie tools and memory processors are available. GPT-Live and its delegated
 model decide who is addressed, without wake-word or question-word matching.
 Potentially consequential actions still need a fresh request and normal approval.

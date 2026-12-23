@@ -110,10 +110,14 @@ def build_session(config, context="", tools=()):
     }
 
     if tools:
+        effort = config.get("openai_live_backend_reasoning_effort", "high")
+        if effort not in ("none", "low", "medium", "high", "xhigh", "max"):
+            raise ValueError("openai_live_backend_reasoning_effort must be none, low, medium, high, xhigh, or max")
         payload["session"]["delegation"] = {
             "type": "responses", "acknowledgement_delay_ms": 800,
             "responses": {
                 "model": config.get("openai_live_backend_model", "gpt-6-luna"),
+                "reasoning": {"effort": effort},
                 "instructions": (context + "\n\n" + ADDRESS_RULES +
                     "\nYou are Cubie's tool backend. Only respond to a direct request to Cubie. "
                     "The addressed_request property must quote ONLY the latest utterance directed to Cubie "
