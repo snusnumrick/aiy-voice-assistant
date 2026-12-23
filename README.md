@@ -497,26 +497,29 @@ Once the assistant is running, here's how to interact with it:
 5. **Interrupting the Assistant:**
    - If you need to interrupt the assistant's response, simply press the button again.
 
-### Optional Gemini 4 Live mode
+### Gemini Live (alternate provider and automatic fallback)
 
-Add this to the Pi's untracked `user.json` and restart Cubie:
+Live is enabled in the shared configuration. To select Gemini instead of GPT-Live,
+add these overrides to the Pi's untracked `user.json` and restart Cubie:
 
 ```json
 {
   "gemini_live_enabled": true,
+  "live_provider": "gemini",
   "gemini_live_voice": "Charon",
-  "gemini_live_thinking_level": "medium"
+  "gemini_live_thinking_level": "low"
 }
 ```
 
 - Tap and release the button in under about 0.35 s to start. When the microphone
   is connected to Gemini, the LED is solid blue. Tap again to end the session.
   If you hold the button instead, Cubie uses its existing push-to-talk engine.
-  Turning the flag off restores the original behavior for every press.
+  The historical `gemini_live_enabled` flag enables or disables Live for either
+  provider; setting it to `false` restores push-to-talk for every press.
 - Set `gemini_live_voice` to another Gemini Live preset if desired. Model
   defaults to `gemini-live-1`; the key is read from `GEMINI_LIVE_API_KEY` or,
   if absent, Cubie's existing `GEMINI_API_KEY` in `.env`.
-- Gemini Live 1 and Gemini 4 Live default to `medium` reasoning. With `low`, `medium`, or
+- Cubie's shared configuration selects `low` reasoning for Gemini Live 1 or Gemini 4 Live. With `low`, `medium`, or
   `high`, Cubie suppresses intermediate spoken updates and plays only the final
   reply; that trades a longer wait for a more considered answer. Set `minimal`
   to return to the fast streaming reply mode. This setting does not affect
@@ -539,9 +542,10 @@ Add this to the Pi's untracked `user.json` and restart Cubie:
   Do not confirm the feature works on hardware until both ALSA devices and
   the LED have been tested on the Pi.
 
-### Optional GPT-Live 1.2 addressee-aware mode
+### GPT-Live 1.2 (default addressee-aware Live provider)
 
-Set these overrides in the Pi's untracked `user.json`:
+The following settings are enabled in `config.json` by default; override them
+in the Pi's untracked `user.json` if needed:
 
 ```json
 {
@@ -568,8 +572,7 @@ voice, set `openai_live_voice` to its saved `voice_...` ID and
 `openai_live_voice_description` to the original description plus desired delivery.
 Built-in voice names such as `ash` continue to work. `openai_live_output_gain_db`
 (default 0) adjusts only GPT-Live speaker output, with a peak ceiling for nonzero gain;
-ordinary TTS, Gemini, microphone input and device volume are unchanged. For this initial
-mode, GPT-Live receives the ordinary system prompt and saved facts, and delegates to
+ordinary TTS, Gemini, microphone input and device volume are unchanged. GPT-Live receives the ordinary system prompt and saved facts, and delegates to
 its configured Responses backend (`gpt-6-luna` by default). Set
 `openai_live_backend_reasoning_effort` to `none`, `low`, `medium`, `high` (default),
 `xhigh`, or `max`. This applies only to delegated backend requests, not direct speech

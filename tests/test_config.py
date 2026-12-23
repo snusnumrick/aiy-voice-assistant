@@ -1,4 +1,6 @@
+import json
 import os
+from pathlib import Path
 import unittest
 
 from src.config import Config
@@ -19,6 +21,13 @@ class TestConfig(unittest.TestCase):
 
         # Remove test environment variable
         del os.environ['APP_TEST_ENV']
+
+    def test_shipped_live_defaults(self):
+        defaults = json.loads((Path(__file__).resolve().parents[1] / "config.json").read_text())
+        self.assertIs(defaults["gemini_live_enabled"], True)
+        self.assertEqual(defaults["live_provider"], "openai")
+        self.assertEqual(defaults["openai_live_backend_reasoning_effort"], "high")
+        self.assertEqual(defaults["gemini_live_thinking_level"], "low")
 
     def test_load_from_file(self):
         config = Config('test_config.json')
