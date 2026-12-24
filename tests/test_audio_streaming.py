@@ -92,14 +92,10 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
         )
 
         with self.assertLogs("src.audio", level="ERROR") as logs:
-            result = await service._receive_transcripts(
-                websocket,
-                asyncio.Event(),
-                [],
-                "",
-            )
-
-        self.assertEqual(result, "")
+            with self.assertRaises(audio.SonioxIncompleteTranscription):
+                await service._receive_transcripts(
+                    websocket, asyncio.Event(), [], "",
+                )
         log_text = "\n".join(logs.output)
         self.assertIn("request_timeout", log_text)
         self.assertIn("request-123", log_text)
@@ -116,6 +112,7 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
                 '{"tokens":[{"text":"first ","is_final":true}]}',
                 '{"tokens":[{"text":"second","is_final":true}]}',
                 '{"tokens":[{"text":"<fin>","is_final":true}]}',
+                '{"finished":true}',
             ]
         )
         send_done = asyncio.Event()
@@ -124,7 +121,7 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
         result = await service._receive_transcripts(websocket, send_done, [], "")
 
         self.assertEqual(result, "first second")
-        self.assertEqual(websocket.recv.await_count, 3)
+        self.assertEqual(websocket.recv.await_count, 4)
 
     async def test_soniox_empty_finished_response_logs_diagnostics(self):
         service = audio.SonioxSpeechRecognition()
@@ -148,6 +145,96 @@ class TestAudioStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reason=finished", log_text)
         self.assertIn("messages=1", log_text)
         self.assertIn("tokens=0", log_text)
+
+    async def test_soniox_full_capture_replayed_after_mid_speech_or_terminal_drop(self):
+        import json
+
+        class Disconnected(Exception):
+            pass
+
+        class Socket:
+            def __init__(self, mode):
+                self.mode = mode
+                self.sent = []
+                self.replies = asyncio.Queue()
+                self.disconnected = False
+
+            async def send(self, payload):
+                if not isinstance(payload, bytes):
+                    return
+                if self.disconnected:
+                    raise Disconnected()
+                self.sent.append(payload)
+                if self.mode == "mid" and len(self.sent) == 5:
+                    await self.replies.put(json.dumps({"tokens": [{"text": "incomplete prefix", "is_final": True}]}))
+                    await self.replies.put(Disconnected())
+                if payload == b"":
+                    if self.mode == "terminal":
+                        await self.replies.put(json.dumps({"tokens": [{"text": "incomplete prefix", "is_final": True}, {"text": "<fin>", "is_final": True}]}))
+                        await self.replies.put(Disconnected())
+                    else:
+                        await self.replies.put(json.dumps({"tokens": [{"text": "full text and unique ending", "is_final": True}, {"text": "<fin>", "is_final": True}]}))
+                        await self.replies.put(json.dumps({"finished": True}))
+
+            async def recv(self):
+                item = await self.replies.get()
+                if isinstance(item, Exception):
+                    self.disconnected = True
+                    raise item
+                return item
+
+            async def close(self):
+                pass
+
+        for mode in ("mid", "terminal"):
+            with self.subTest(mode=mode):
+                service = audio.SonioxSpeechRecognition()
+                service.asyncio = asyncio
+                service.json = json
+                service.ConnectionClosed = Disconnected
+                service.response_timeout_sec = 1
+                service.replay_max_bytes = 16 * 1024 * 1024
+                service.send_finalize = True
+                service._build_config_message = lambda context: {}
+                first, second = Socket(mode), Socket("success")
+                service._connect_websocket_with_retry = AsyncMock(side_effect=[first, second])
+                # 230 chunks at .3 s: nearly 70 seconds of captured audio.
+                chunks = [i.to_bytes(2, "little") * 4800 for i in range(230)]
+
+                async def source():
+                    for chunk in chunks:
+                        yield chunk
+                        await asyncio.sleep(0)
+
+                result = await asyncio.wait_for(
+                    service.transcribe_stream(source(), {}), timeout=5
+                )
+                self.assertEqual(result, "full text and unique ending")
+                self.assertEqual(second.sent, chunks + [b""])
+                self.assertEqual(service._connect_websocket_with_retry.await_count, 2)
+                self.assertFalse(service.last_incomplete)
+
+    async def test_soniox_double_failure_never_dispatches_prefix(self):
+        service = audio.SonioxSpeechRecognition()
+        service.asyncio = asyncio
+        service.replay_max_bytes = 1000
+        service._transcribe_stream_async = AsyncMock(side_effect=audio.SonioxIncompleteTranscription("drop"))
+        result = await service.transcribe_stream(iter([b"one", b"two"]), {})
+        self.assertEqual(result, "")
+        self.assertTrue(service.last_incomplete)
+        self.assertEqual(service._transcribe_stream_async.await_count, 2)
+
+    async def test_soniox_header_auth_and_extended_ping_timeout(self):
+        service = audio.SonioxSpeechRecognition()
+        service.api_key = "dummy"
+        service.ping_timeout_sec = 60
+        service.websockets = MagicMock()
+        service.websockets.connect = AsyncMock(return_value=object())
+        await service._connect_websocket_with_retry("wss://example.invalid")
+        service.websockets.connect.assert_awaited_once_with(
+            "wss://example.invalid", extra_headers={"Authorization": "Bearer dummy"},
+            ping_interval=20, ping_timeout=60,
+        )
 
     async def test_transcriber_forwards_first_chunk_after_button_wait(self):
         await self._exercise_live_gesture(enabled=False, brief=False)

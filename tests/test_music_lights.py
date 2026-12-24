@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from src.music_lights import (
+    analyze_music_audio,
     detect_rhythm,
     generate_light_track,
     load_or_generate_light_track,
@@ -60,6 +61,18 @@ def test_pcm_formats_and_opposite_phase_stereo(tmp_path, width, amplitude):
     frames = generate_light_track(song)
     assert valid_light_track(frames)
     assert frames[20]["brightness"] > 0.9
+
+
+@pytest.mark.parametrize("width,amplitude", [(1, 100), (2, 25000), (3, 6000000), (4, 1500000000)])
+def test_native_loudness_matches_reference(tmp_path, width, amplitude):
+    song = tmp_path / "stereo.wav"
+    write_song(song, [amplitude, 0, amplitude // 2], channels=2, width=width)
+    native = analyze_music_audio(song)
+    with patch("src.music_lights.audioop", None):
+        reference = analyze_music_audio(song)
+    assert native.levels == pytest.approx(reference.levels, abs=1e-9)
+    assert native.duration == reference.duration
+    assert (native.beat_period, native.beat_phase) == (reference.beat_period, reference.beat_phase)
 
 
 def test_silent_and_empty_audio(tmp_path):

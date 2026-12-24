@@ -520,3 +520,33 @@ class TestConversationManagerBuffer(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_background_answer_uses_full_provider_data_in_separate_no_tool_model():
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from src.conversation_manager import ConversationManager
+    source = "Степанида"
+    answer = "Длинный ответ. " * 100 + "Не потерять финальное время 11:17."
+    captured = []
+    async def response(messages):
+        captured.extend(messages)
+        yield "Степанида советует прибыть к 11:17."
+    manager = ConversationManager.__new__(ConversationManager)
+    manager.config = {"muse_enabled": True, "muse_eligible_adult_device": True, "muse_name": source}
+    manager.background_answer_model = SimpleNamespace(get_response_async=response)
+    manager.current_language_code = "ru"
+    from collections import deque
+    manager.message_history = deque([{"role": "system", "content": "Hidden system facts"},
+                               {"role": "user", "content": "Во сколько быть в аэропорту?"}])
+    job = {"kind": "muse_task", "state": "complete", "answer": answer}
+    original = list(manager.message_history)
+    result = asyncio.run(manager.compose_background_answer(job))
+    assert result == "Степанида советует прибыть к 11:17."
+    inputs = json.loads(captured[1]["content"])
+    assert inputs["returned_answer"] == source + ": " + answer
+    assert "Во сколько быть" in inputs["recent_conversation"][0]["content"]
+    assert "Hidden system facts" not in str(captured)
+    assert "You have no tools" in captured[0]["content"]
+    assert list(manager.message_history) == original

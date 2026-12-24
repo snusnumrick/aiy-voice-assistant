@@ -1,13 +1,18 @@
 """Optional Gemini Live session for the AIY Voice Kit."""
 
 import asyncio
+import audioop
 import base64
 import json
 import logging
 import os
+import re
+import time
 from urllib.parse import urlencode
 
 import aiohttp
+
+from .async_jobs import notice_content, notice_expected_text
 
 logger = logging.getLogger(__name__)
 ENDPOINT = (
@@ -186,7 +191,7 @@ class AlsaLiveAudio:
 
         # A tool may be playing a song independently using the legacy player.
         if self.player.is_playing():
-            return
+            return False
         if self.output is None:
             self.output = await asyncio.create_subprocess_exec(
                 *aplay(AudioFormat(24000, 1, 2)),
@@ -195,16 +200,20 @@ class AlsaLiveAudio:
             )
         self.output.stdin.write(data)
         await self.output.stdin.drain()
+        return True
 
     async def end_turn(self):
         if self.output is not None:
             self.output.stdin.close()
+            drained = False
             try:
-                await asyncio.wait_for(self.output.wait(), 8)
+                drained = await asyncio.wait_for(self.output.wait(), 8) == 0
             except asyncio.TimeoutError:
                 await stop_process(self.output)
             self.output = None
             self.muted_until = asyncio.get_running_loop().time() + 0.15
+            return drained
+        return False
 
     async def interrupt(self):
         await stop_process(self.output)
@@ -217,7 +226,7 @@ class AlsaLiveAudio:
 
 
 class GeminiLiveSession:
-    def __init__(self, config, tools, audio, instructions, on_ready, on_turn=None):
+    def __init__(self, config, tools, audio, instructions, on_ready, on_turn=None, job_store=None):
         self.config = config
         self.tools = {tool.name: tool for tool in tools}
         self.audio = audio
@@ -234,10 +243,20 @@ class GeminiLiveSession:
         self.tool_results = {}
         self.cancelled_ids = set()
         self.tool_lock = asyncio.Lock()
+        self.job_store = job_store
+        self.last_job_activity = time.monotonic()
+        self.job_notice_idle = False
+        self.job_notice_pending = None
+        self.job_notice_expected = None
+        self.job_notice_audio = False
+        self.job_notice_audio_failed = False
+        self.job_notice_attempted = set()
 
     async def _send_audio(self, ws):
         while True:
             data = await self.audio.read()
+            if self.job_store is not None and data and audioop.rms(data, 2) > self.config.get("live_job_notice_mic_rms", 250):
+                self.last_job_activity = time.monotonic()
             await ws.send_json(
                 {
                     "realtimeInput": {
@@ -276,15 +295,44 @@ class GeminiLiveSession:
             self.playback_task = None
         await self.audio.interrupt()
 
-    async def _play_final_audio(self, pcm):
+    async def _play_final_audio(self, pcm, notice_id=None, manual_text=""):
         try:
-            await self.audio.play(pcm)
-            await self.audio.end_turn()
+            played = await self.audio.play(pcm)
+            drained = await self.audio.end_turn()
+            if (notice_id is not None and played is not False and drained is True
+                    and self.job_store is not None):
+                self.job_store.mark_notified(notice_id)
+            if self.job_store is not None and manual_text:
+                self.job_store.finish_manual_reads(manual_text, self.config,
+                    delivered=played is not False and drained is True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Gemini Live playback failed (%s)", type(exc).__name__)
             await self.audio.interrupt()
+
+    async def _send_job_notices(self, ws):
+        while True:
+            if (self.job_store is not None and self.config.get("gemini_live_job_notices", False) is True
+                    and self.job_notice_idle and not self.tool_tasks and not self.pending_audio
+                    and (self.playback_task is None or self.playback_task.done())
+                    and time.monotonic() - self.last_job_activity >= self.config.get("live_job_notice_quiet_seconds", 2.0)):
+                job = self.job_store.next_notice(exclude=self.job_notice_attempted)
+                if job:
+                    self.job_notice_attempted.add(job["id"])
+                    self.job_notice_expected = notice_expected_text(job, self.config)
+                    if not self.job_notice_expected:
+                        continue
+                    self.job_notice_pending = job["id"]
+                    self.job_notice_audio = False
+                    self.job_notice_audio_failed = False
+                    self.job_notice_idle = False
+                    try:
+                        await ws.send_json({"realtimeInput": {"text": "[Cubie application completion event] " + notice_content(job, self.config)}})
+                    except Exception:
+                        self.job_notice_pending = None
+                        logger.warning("Gemini Live background notice not confirmed")
+            await asyncio.sleep(0.5)
 
     async def _receive(self, ws):
         go_away = False
@@ -325,6 +373,9 @@ class GeminiLiveSession:
                     task.add_done_callback(finished)
             server = event.get("serverContent", {})
             status = server.get("interactionStatus")
+            if status == "IN_PROGRESS" or server.get("modelTurn") or server.get("inputTranscription"):
+                self.job_notice_idle = False
+                self.last_job_activity = time.monotonic()
             if status in ("IN_PROGRESS", "IDLE"):
                 thinking_in_progress = self.background_thinking and status == "IN_PROGRESS"
             for field, buffer in (
@@ -335,6 +386,8 @@ class GeminiLiveSession:
                 if text:
                     buffer.append(text)
             interrupted = server.get("interrupted", False)
+            if interrupted or server.get("inputTranscription", {}).get("text"):
+                self.job_notice_pending = None
             if interrupted:
                 # Google sends turnComplete after interrupted. Keep user speech
                 # for history, but not an assistant reply that was cut off.
@@ -350,7 +403,10 @@ class GeminiLiveSession:
                     if self.background_thinking:
                         self.pending_audio.extend(pcm)
                     else:
-                        await self.audio.play(pcm)
+                        played = await self.audio.play(pcm)
+                        if self.job_notice_pending:
+                            self.job_notice_audio |= played is not False
+                            self.job_notice_audio_failed |= played is False
             if server.get("turnComplete"):
                 if thinking_in_progress:
                     # A completed speech segment can be only a progress update.
@@ -358,17 +414,38 @@ class GeminiLiveSession:
                     self.pending_audio.clear()
                     self.assistant_transcript.clear()
                 else:
+                    # Experimental text events do not have correlated ACKs.
+                    # A matching transcript is necessary, and the audio must drain.
+                    normalize = lambda text: " ".join(re.findall(r"\w+", text.casefold()))
+                    notice_id = None
+                    if self.job_notice_pending and not interrupted and self.job_notice_expected:
+                        expected = normalize(self.job_notice_expected)
+                        said = normalize("".join(self.assistant_transcript))
+                        if expected and expected in said:
+                            notice_id = self.job_notice_pending
+                    manual_text = "" if interrupted else "".join(self.assistant_transcript)
+                    if interrupted and self.job_store is not None:
+                        self.job_store.finish_manual_reads()
+                    self.job_notice_pending = None
+                    self.job_notice_idle = True
+                    self.last_job_activity = time.monotonic()
                     self._record_turn(interrupted=interrupted)
                     if self.background_thinking:
                         if self.pending_audio:
                             if self.playback_task is not None and not self.playback_task.done():
                                 await self._stop_playback()
                             self.playback_task = asyncio.create_task(
-                                self._play_final_audio(bytes(self.pending_audio))
+                                self._play_final_audio(bytes(self.pending_audio), notice_id, manual_text)
                             )
                         self.pending_audio.clear()
                     else:
-                        await self.audio.end_turn()
+                        drained = await self.audio.end_turn()
+                        if (notice_id and drained is True and self.job_notice_audio
+                                and not self.job_notice_audio_failed and self.job_store is not None):
+                            self.job_store.mark_notified(notice_id)
+                        if self.job_store is not None:
+                            self.job_store.finish_manual_reads(manual_text, self.config,
+                                delivered=not interrupted and drained is True)
             if (go_away and self.handle and not self.tool_tasks and not self.pending_audio
                     and not thinking_in_progress):
                 return
@@ -411,6 +488,7 @@ class GeminiLiveSession:
                         ready = True
                     sending = asyncio.create_task(self._send_audio(ws))
                     receiving = asyncio.create_task(self._receive(ws))
+                    notices = asyncio.create_task(self._send_job_notices(ws)) if self.job_store is not None else None
                     try:
                         finished, _ = await asyncio.wait(
                             (sending, receiving),
@@ -421,7 +499,9 @@ class GeminiLiveSession:
                     finally:
                         sending.cancel()
                         receiving.cancel()
-                        await asyncio.gather(sending, receiving, return_exceptions=True)
+                        if notices is not None:
+                            notices.cancel()
+                        await asyncio.gather(sending, receiving, *([notices] if notices is not None else []), return_exceptions=True)
                     if not self.background_thinking:
                         await self.audio.interrupt()
                     if self.handle is None:
@@ -452,4 +532,6 @@ class GeminiLiveSession:
                     self.playback_task.cancel()
                     await asyncio.gather(self.playback_task, return_exceptions=True)
                 self._record_turn(interrupted=True)
+                if self.job_store is not None:
+                    self.job_store.finish_manual_reads()
                 await self.audio.close()

@@ -1765,8 +1765,8 @@ class OpenAIModelWithTools(OpenAIModel):
         stream = await self.client_async.chat.completions.create(
             model=self.model,
             messages=messages,
-            tools=self.tools_description,
             stream=True,
+            **({"tools": self.tools_description} if self.tools_description else {}),
         )
         tool_name = ""
         tools: dict[str, ToolCall] = {}

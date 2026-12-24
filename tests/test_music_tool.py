@@ -59,7 +59,7 @@ class TestMusicToolFactory(unittest.TestCase):
     def test_claude_schema_includes_style_constraints_for_both_providers(self, _mock_discover):
         from src.ai_models_with_tools import ClaudeAIModelWithTools
 
-        for provider in ("minimax", "gemini", "elevenlabs"):
+        for provider in ("minimax", "gemini", "elevenlabs", "mureka"):
             with self.subTest(provider=provider):
                 tool = create_music_tool(
                     self._config(music_tool_provider=provider), response_player=MagicMock()
@@ -166,6 +166,7 @@ class TestAutomaticMusicLights(unittest.TestCase):
             decoded = MagicMock()
             decoded.export.side_effect = lambda path, format: self._write_wav(path)
             with patch("src.music_tool.HAS_PYDUB", True), \
+                    patch("src.music_tool.shutil.which", return_value=None), \
                     patch("src.music_tool.AudioSegment") as segment:
                 segment.from_mp3.return_value = decoded
                 tool._queue_generated_audio(song, None)
@@ -173,6 +174,21 @@ class TestAutomaticMusicLights(unittest.TestCase):
             self.assertEqual(queued[1], str(song.with_suffix(".wav")))
             self.assertEqual(queued[0]["light_track"][-1]["time"], 2)
             self.assertTrue(Path(str(song) + ".light.json").exists())
+
+    def test_generated_mp3_uses_direct_ffmpeg_without_pydub(self):
+        with tempfile.TemporaryDirectory() as directory:
+            song = Path(directory) / "song.mp3"
+            song.write_bytes(b"provider mp3")
+            tool = self._tool(Path(directory))
+            with patch("src.music_tool.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                    patch("src.music_tool.subprocess.run") as run, \
+                    patch("src.music_tool.AudioSegment") as segment:
+                run.side_effect = lambda args, **kwargs: self._write_wav(args[-1])
+                tool._queue_generated_audio(song, None)
+            self.assertIn("pcm_s16le", run.call_args.args[0])
+            segment.from_mp3.assert_not_called()
+            self.assertEqual(tool.response_player.add_music.call_args.args[0][1],
+                             str(song.with_suffix(".wav")))
 
     def test_lights_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -306,6 +322,22 @@ class TestMusicMetadata(unittest.TestCase):
             MusicTool._readable_lyrics("[Verse]\nFirst line\n[Chorus]\nSecond line\n\n[Outro]\nLast line"),
             "First line\n\nSecond line\n\nLast line",
         )
+
+    @patch("src.music_tool.MP3")
+    @patch("src.music_tool.AudioSegment")
+    @patch("src.music_tool.MusicTool._discover_music_folder", return_value=Path("/tmp"))
+    def test_duration_metadata_never_decodes_audio(self, _discover, segment, mp3):
+        from mutagen.id3 import ID3
+
+        mp3.return_value.info.length = 195.030188
+        tool = MiniMaxMusicTool(Config(config_file="__missing_config__.json",
+                                       user_config_file="__missing_user__.json"), MagicMock())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.mp3"
+            path.write_bytes(b"")
+            tool._add_mp3_metadata(path, "style", "Lyrics", title="Song")
+            self.assertEqual(str(ID3(path)["TLEN"]), "195030")
+        segment.from_mp3.assert_not_called()
 
     @patch("src.music_tool.HAS_PYDUB", False)
     @patch("src.music_tool.MusicTool._discover_music_folder", return_value=Path("/tmp"))
@@ -638,3 +670,188 @@ class TestElevenLabsMusicTool(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestMurekaMusicTool(unittest.TestCase):
+    def setUp(self):
+        self.discover = patch("src.music_tool.MusicTool._discover_music_folder", return_value=Path("/tmp"))
+        self.discover.start()
+        self.addCleanup(self.discover.stop)
+        self.env = patch.dict(os.environ, {"FAL_KEY": "test-fal-key"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _tool(self, **settings):
+        return create_music_tool(Config(config_file="__missing_config__.json",
+                                       user_config_file="__missing_user__.json",
+                                       music_tool_provider="mureka", **settings), MagicMock())
+
+    @staticmethod
+    def _response(status=200, body=None, audio=None):
+        response = AsyncMock()
+        response.status = status
+        response.json.return_value = body
+        response.read.return_value = audio
+        context = MagicMock()
+        context.__aenter__.return_value = response
+        return context
+
+    def test_factory_and_aliases(self):
+        self.assertEqual(normalize_music_provider("fal"), "mureka")
+        self.assertEqual(normalize_music_provider("mureka-9.5"), "mureka")
+        self.assertIn("Mureka", self._tool().provider_display_name)
+
+    @patch("src.music_tool.MusicTool._process_generated_audio_async", return_value=Path("/tmp/song.mp3"))
+    @patch("src.music_tool.aiohttp.ClientSession.get")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_sends_separate_lyrics_single_mp3_and_downloads_without_auth(self, post, get, process):
+        post.return_value = self._response(body={
+            "request_id": "request-1",
+            "status_url": "https://queue.fal.run/mureka/v9.5/requests/request-1/status",
+            "response_url": "https://queue.fal.run/mureka/v9.5/requests/request-1",
+        })
+        get.side_effect = [
+            self._response(body={"status":"COMPLETED"}),
+            self._response(body={"audio":{"url":"https://v3b.fal.media/files/song.mp3"}, "song_id":"song-1"}),
+            self._response(audio=b"mp3-audio"),
+        ]
+        lyrics="[Verse]\nВ бумаге лежал твой поДАрок"
+        result=asyncio.run(self._tool(mureka_music_duration=195).generate_music_async(
+            {"prompt":"Warm acoustic folk", "lyrics":lyrics, "title":"Подарок"}))
+        self.assertIn("Music generated and playing", result)
+        self.assertEqual(post.call_count,1)
+        self.assertEqual(post.call_args.args[0],"https://queue.fal.run/mureka/v9.5/generate/song")
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"],"Key test-fal-key")
+        self.assertEqual(post.call_args.kwargs["json"],{"prompt":"Warm acoustic folk","lyrics":lyrics,
+                   "duration":195,"num_outputs":1,"output_format":"mp3"})
+        self.assertNotIn("Authorization",get.call_args.kwargs.get("headers",{}))
+        self.assertEqual(process.call_args.kwargs["lyrics"],lyrics)
+        self.assertEqual(process.call_args.kwargs["audio_data"],b"mp3-audio")
+
+    @patch("src.music_tool.MusicTool._process_generated_audio_async", return_value=Path("/tmp/song.mp3"))
+    @patch("src.music_tool.aiohttp.ClientSession.get")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_instrumental_uses_dedicated_endpoint_not_prompt_song(self, post, get, process):
+        post.return_value=self._response(body={"request_id":"r","status_url":"https://queue.fal.run/mureka/v9.5/requests/r/status","response_url":"https://queue.fal.run/mureka/v9.5/requests/r"})
+        get.side_effect=[self._response(body={"status":"COMPLETED"}),self._response(body={"audio":{"url":"https://v3b.fal.media/files/song.mp3"}}),self._response(audio=b"mp3")]
+        result=asyncio.run(self._tool().generate_music_async({"prompt":"Gentle piano instrumental"}))
+        self.assertIn("Music generated and playing", result)
+        self.assertTrue(post.call_args.args[0].endswith("/generate/instrumental"))
+        self.assertEqual(post.call_args.kwargs["json"],{"prompt":"Gentle piano instrumental","num_outputs":1,"output_format":"mp3"})
+
+    @patch("src.music_tool.ElevenLabsMusicTool.generate_music_async",new_callable=AsyncMock,return_value="Music generated and playing. Local MP3: /tmp/fallback.mp3")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_missing_key_fallback(self,post,fallback):
+        tool=self._tool()
+        tool.api_key=None
+        result=asyncio.run(tool.generate_music_async({"prompt":"Warm acoustic folk","lyrics":"[Verse]\nOne line","model":"mureka-9.5"}))
+        self.assertIn("fallback",result)
+        fallback.assert_awaited_once_with({"prompt":"Warm acoustic folk","lyrics":"[Verse]\nOne line"})
+        post.assert_not_called()
+
+    @patch("src.music_tool.ElevenLabsMusicTool.generate_music_async",new_callable=AsyncMock,return_value="Music generated and playing. Local MP3: /tmp/fallback.mp3")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_definite_rejection_fallback_but_not_ambiguous_submit(self,post,fallback):
+        tool=self._tool()
+        post.return_value=self._response(status=402)
+        params={"prompt":"Warm acoustic folk","lyrics":"One line"}
+        result=asyncio.run(tool.generate_music_async(params))
+        fallback.assert_awaited_once()
+        self.assertIn("fallback",result)
+        post.reset_mock()
+        fallback.reset_mock()
+        post.side_effect=asyncio.TimeoutError()
+        result=asyncio.run(tool.generate_music_async(params))
+        self.assertTrue(result.startswith("Error:"))
+        self.assertEqual(post.call_count,1)
+        fallback.assert_not_called()
+
+    @patch("src.music_tool.ElevenLabsMusicTool.generate_music_async",new_callable=AsyncMock)
+    @patch("src.music_tool.aiohttp.ClientSession.get")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_accepted_request_failure_not_resubmitted_or_fallback(self,post,get,fallback):
+        post.return_value=self._response(body={"request_id":"r","status_url":"https://queue.fal.run/mureka/v9.5/requests/r/status","response_url":"https://queue.fal.run/mureka/v9.5/requests/r"})
+        get.return_value=self._response(status=500)
+        result=asyncio.run(self._tool().generate_music_async({"prompt":"Warm acoustic folk","lyrics":"One line"}))
+        self.assertTrue(result.startswith("Error:"))
+        self.assertEqual(post.call_count,1)
+        fallback.assert_not_called()
+
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_validation_prevents_charge(self,post):
+        tool=self._tool()
+        for params in ({},{"prompt":"p"*1025,"lyrics":"test"},{"prompt":"Warm acoustic folk","lyrics":"x"*5001},{"prompt":"Warm acoustic folk","model":"untrusted/model"}):
+            self.assertTrue(asyncio.run(tool.generate_music_async(params)).startswith("Error:"))
+        post.assert_not_called()
+
+    def test_mureka_tool_warns_conversation_not_to_retry_ambiguous_jobs(self):
+        definition=self._tool().tool_definition()
+        self.assertIn("do not call generate_music again",definition.rule_instructions["english"])
+        self.assertIn("gender",[p.name for p in definition.parameters])
+
+    @patch("src.music_tool.MusicTool._process_generated_audio_async", return_value=Path("/tmp/song.mp3"))
+    @patch("src.music_tool.asyncio.sleep",new_callable=AsyncMock)
+    @patch("src.music_tool.aiohttp.ClientSession.get")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_queue_polling_and_vocal_gender(self,post,get,sleep,process):
+        post.return_value=self._response(body={"request_id":"r","status_url":"https://queue.fal.run/mureka/v9.5/requests/r/status","response_url":"https://queue.fal.run/mureka/v9.5/requests/r"})
+        get.side_effect=[self._response(body={"status":"IN_QUEUE"}),self._response(body={"status":"IN_PROGRESS"}),
+                         self._response(body={"status":"COMPLETED"}),self._response(body={"audio":{"url":"https://v3b.fal.media/files/song.mp3"}}),self._response(audio=b"mp3")]
+        result=asyncio.run(self._tool().generate_music_async({"prompt":"Warm acoustic folk","lyrics":"One line","gender":"female"}))
+        self.assertIn("Music generated and playing",result)
+        self.assertEqual(post.call_count,1)
+        self.assertEqual(sleep.await_count,2)
+        self.assertEqual(post.call_args.kwargs["json"]["gender"],"female")
+        self.assertNotIn("duration",post.call_args.kwargs["json"])
+
+    @patch("src.music_tool.aiohttp.ClientSession.get")
+    @patch("src.music_tool.aiohttp.ClientSession.post")
+    def test_queue_credentials_never_sent_to_untrusted_url(self,post,get):
+        post.return_value=self._response(body={"request_id":"r","status_url":"https://other.example/requests/r/status","response_url":"https://queue.fal.run/mureka/v9.5/requests/r"})
+        result=asyncio.run(self._tool().generate_music_async({"prompt":"Warm acoustic folk","lyrics":"One line"}))
+        self.assertTrue(result.startswith("Error:"))
+        get.assert_not_called()
+
+    @patch("src.music_tool.MurekaMusicTool")
+    def test_factory_selects_elevenlabs_before_initializing_mureka_without_key(self, mureka):
+        for unavailable_key in (None, "", "   "):
+            with self.subTest(key=unavailable_key), patch.dict(os.environ):
+                if unavailable_key is None:
+                    os.environ.pop("FAL_KEY", None)
+                else:
+                    os.environ["FAL_KEY"] = unavailable_key
+                tool = self._tool()
+                self.assertIsInstance(tool, ElevenLabsMusicTool)
+        mureka.assert_not_called()
+
+
+class TestBackgroundMusic(unittest.TestCase):
+    def test_background_prepare_does_not_play_or_decode(self):
+        from src.music_tool import _DEFER_MUSIC_PLAYBACK
+        async def run():
+            tool = object.__new__(MiniMaxMusicTool)
+            tool.response_player = MagicMock()
+            with patch.object(tool, "_process_generated_audio", return_value=Path("/tmp/mock-existing.mp3")) as save, \
+                    patch.object(tool, "_prepare_music_audio", new_callable=AsyncMock) as prepare:
+                token = _DEFER_MUSIC_PLAYBACK.set(True)
+                try:
+                    self.assertEqual(await tool._process_generated_audio_async(audio_data=b"fixture", prompt="mock"), Path("/tmp/mock-existing.mp3"))
+                finally:
+                    _DEFER_MUSIC_PLAYBACK.reset(token)
+                self.assertFalse(save.call_args.kwargs["queue_audio"])
+                prepare.assert_not_called()
+                tool.response_player.add_music.assert_not_called()
+            self.assertFalse(_DEFER_MUSIC_PLAYBACK.get())
+        asyncio.run(run())
+
+    def test_background_result_is_saved_name_only(self):
+        from src.music_tool import _music_success_prefix
+        with tempfile.TemporaryDirectory() as directory:
+            tool = object.__new__(MiniMaxMusicTool)
+            tool.music_dir = Path(directory)
+            result_file = tool.music_dir / "existing-fixture.mp3"
+            result_file.touch()
+            async def fake_provider(args):
+                return f"{_music_success_prefix()} Local MP3: {result_file}"
+            with patch.object(tool, "generate_music_async", side_effect=fake_provider):
+                result = json.loads(asyncio.run(tool.generate_music_background_async({})))
+            self.assertEqual(result, {"ok": True, "saved_name": "existing-fixture"})

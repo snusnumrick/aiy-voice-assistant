@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Sequence
 from enum import Enum
@@ -530,6 +531,7 @@ class OpenAIModel(AIModel):
         reasoning_effort: Optional[Union[str, ReasoningEffort]] = None,
         api: Optional[str] = None,
         max_tokens: Optional[int] = None,
+        usage_label: Optional[str] = None,
     ):
         """
         Initialize the OpenAI model.
@@ -551,6 +553,9 @@ class OpenAIModel(AIModel):
         self.model = model_id or config.get("openai_model", "gpt-4o")
         logging.info(f"Using model: {self.model}")
         self.max_tokens = max_tokens or config.get("max_tokens", 4096)
+        self._explicit_token_budget = max_tokens is not None
+        self.usage_label = usage_label
+        self.usage_rates = (config.get("openai_response_cost_rates", {}) or {}).get(self.model, {})
         # Preserve for REST fallback
         self.base_url = base_url or getattr(openai, "base_url", None) or "https://api.openai.com/v1"
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
@@ -598,6 +603,31 @@ class OpenAIModel(AIModel):
                 except Exception:
                     self.client_async = None
 
+    def _log_response_usage(self, response, started_at: float, effort: Optional[str]) -> None:
+        """Report provider usage, including reasoning already included in output tokens."""
+        if not self.usage_label:
+            return
+        def field(obj, name, default=None):
+            return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+        usage = field(response, "usage")
+        elapsed = time.monotonic() - started_at
+        if usage is None:
+            logging.info("%s API request: model=%s effort=%s elapsed_sec=%.2f status=%s usage=unavailable",
+                         self.usage_label, self.model, effort, elapsed, field(response, "status", "unknown"))
+            return
+        input_tokens = int(field(usage, "input_tokens", 0) or 0)
+        output_tokens = int(field(usage, "output_tokens", 0) or 0)
+        cached = int(field(field(usage, "input_tokens_details"), "cached_tokens", 0) or 0)
+        cached = min(input_tokens, max(0, cached))
+        reasoning = int(field(field(usage, "output_tokens_details"), "reasoning_tokens", 0) or 0)
+        cost = "unknown"
+        if all(key in self.usage_rates for key in ("input", "cached_input", "output")):
+            cost = f"${((input_tokens - cached) * self.usage_rates['input'] + cached * self.usage_rates['cached_input'] + output_tokens * self.usage_rates['output']) / 1_000_000:.6f}"
+        logging.info("%s API request: model=%s effort=%s elapsed_sec=%.2f status=%s "
+                     "input_tokens=%d cached_input_tokens=%d output_tokens=%d reasoning_tokens=%d estimated_cost_usd=%s",
+                     self.usage_label, self.model, effort, elapsed, field(response, "status", "unknown"),
+                     input_tokens, cached, output_tokens, reasoning, cost)
+
     def get_response(
         self, messages: MessageList, reasoning_effort: Optional[Union[str, ReasoningEffort]] = None
     ) -> str:
@@ -627,29 +657,29 @@ class OpenAIModel(AIModel):
                 return msgs
 
         def _extract_responses_output(resp_obj) -> str:
-            # Try to extract content from Responses API shape
+            def field(obj, name, default=None):
+                return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+            status = field(resp_obj, "status")
+            if status == "incomplete":
+                reason = field(field(resp_obj, "incomplete_details"), "reason")
+                if reason == "max_output_tokens":
+                    raise TruncatedResponseError("OpenAI response truncated: max_output_tokens")
+                raise RuntimeError(f"OpenAI response incomplete: {reason}")
+            if status and status != "completed":
+                raise RuntimeError(f"OpenAI response not completed: {status}")
             out_text = []
-            try:
-                output = getattr(resp_obj, "output", None) or resp_obj.get("output")
-            except Exception:
-                output = None
-            if output:
-                for item in output:
-                    content = getattr(item, "content", None) or item.get("content")
-                    if content:
-                        for c in content:
-                            text = getattr(c, "text", None) or c.get("text")
-                            if text:
-                                out_text.append(text)
-            # Fallback to text field
-            if not out_text:
-                try:
-                    text = getattr(resp_obj, "text", None) or resp_obj.get("text")
-                    if text:
-                        out_text.append(text)
-                except Exception:
-                    pass
-            return "".join(out_text).strip()
+            for item in field(resp_obj, "output") or []:
+                if field(item, "type") not in (None, "message"):
+                    continue
+                for part in field(item, "content") or []:
+                    if field(part, "type") not in (None, "output_text"):
+                        continue
+                    if field(part, "text"):
+                        out_text.append(field(part, "text"))
+            # Legacy/mock response compatibility.
+            return ("".join(out_text) or field(resp_obj, "output_text") or
+                    field(resp_obj, "text") or "").strip()
 
         # Branch by API mode
         if self.api_mode == "chat_completions":
@@ -721,12 +751,17 @@ class OpenAIModel(AIModel):
             ):
                 try:
                     kwargs = {"model": self.model, "input": _messages_to_input(messages)}
+                    if self._explicit_token_budget:
+                        kwargs["max_output_tokens"] = self.max_tokens
                     if eff:
                         kwargs["reasoning"] = {"effort": eff}
+                    request_started = time.monotonic()
                     response = self.client.responses.create(**kwargs)
+                    self._log_response_usage(response, request_started, eff)
                     text = _extract_responses_output(response)
-                    if text:
-                        return text
+                    if not text:
+                        raise RuntimeError("OpenAI returned no response text")
+                    return text
                 except Exception as e:
                     logging.error(f"Error in OpenAI Responses SDK call: {str(e)}")
                     raise
@@ -741,8 +776,11 @@ class OpenAIModel(AIModel):
                     "model": self.model,
                     "input": _messages_to_input(messages),
                 }
+                if self._explicit_token_budget:
+                    payload["max_output_tokens"] = self.max_tokens
                 if eff:
                     payload["reasoning"] = {"effort": eff}
+                request_started = time.monotonic()
                 resp = requests.post(
                     url,
                     headers=headers,
@@ -751,10 +789,11 @@ class OpenAIModel(AIModel):
                 )
                 resp.raise_for_status()
                 data = resp.json()
+                self._log_response_usage(data, request_started, eff)
                 text = _extract_responses_output(data)
                 if text:
                     return text
-                return json.dumps(data)
+                raise RuntimeError("OpenAI returned no response text")
             except Exception as e:
                 logging.error(f"Error in OpenAI REST Responses call: {str(e)}")
                 raise

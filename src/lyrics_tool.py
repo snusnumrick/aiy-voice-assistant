@@ -56,6 +56,13 @@ LYRICS_SYSTEM_INSTRUCTION = """Пиши песню как цельный мал�
 кода. Где уместно, используй короткие метки разделов: [Verse], [Chorus], [Bridge], [Outro]."""
 
 
+LYRICS_MINIMAL_INSTRUCTION = """Compose or revise the requested original song. Return only
+the finished lyrics with section labels where appropriate. Follow the requested language,
+audience, structure and exact preservation constraints. In Russian, retain normative ё
+and capitalize the stressed syllable of multisyllabic words (поДАрок, моЛОко); no diacritics.
+Do not add commentary."""
+
+
 LYRICS_REVIEW_INSTRUCTION = """Перечитай текущую версию песни и исходный запрос. Проверь:
 соответствие замыслу и аудитории; связность сюжета и образов; естественность языка;
 смысл каждой строки; отсутствие натянутых рифм и лишних деталей; пригодность для пения;
@@ -107,7 +114,8 @@ class LyricsTool:
             "Lyrics tool configured: provider=%s model=%s reasoning_level=%s",
             self.provider,
             self.model or "not configured",
-            config.get("lyrics_reasoning_level", "provider default"),
+            (config.get("lyrics_reasoning_effort") if self.provider != "gemini"
+             else config.get("lyrics_reasoning_level", "provider default")),
         )
 
     def tool_definition(self):
@@ -248,7 +256,11 @@ class LyricsTool:
         try:
             model = self._get_model()
             logger.info("Lyrics model ready: %s", type(model).__name__)
-            system_instruction = LYRICS_SYSTEM_INSTRUCTION
+            prompt_mode = self.config.get("lyrics_prompt_mode", "specialist")
+            if prompt_mode not in ("specialist", "minimal"):
+                return "Error: lyrics_prompt_mode must be specialist or minimal"
+            system_instruction = (LYRICS_SYSTEM_INSTRUCTION if prompt_mode == "specialist"
+                                  else LYRICS_MINIMAL_INSTRUCTION)
             if child_appropriate:
                 system_instruction += (
                     "\nАудитория: ребёнок или возраст неизвестен. Пиши текст, подходящий детям. "
@@ -377,7 +389,9 @@ class LyricsTool:
                 self.config,
                 model_id=self.model,
                 reasoning_effort=self.config.get("lyrics_reasoning_effort"),
+                api="responses",
                 max_tokens=max_tokens,
+                usage_label="Lyrics",
             )
         else:
             self._model = ClaudeAIModel(

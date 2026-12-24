@@ -38,6 +38,7 @@ PROFILE_TOOL_NAMES = {
         "list_web_search_reports",
         "get_web_search_report",
         "wise_wizard",
+        "muse_task",
         "list_wizard_reports",
         "get_wizard_report",
         "weather_info",
@@ -85,7 +86,7 @@ def wants_detailed_response(text: str) -> bool:
     return any(re.search(pattern, lowered) for pattern in DETAIL_PATTERNS)
 
 
-def classify_tool_profile(text: str, default_profile: str = PROFILE_CHAT_ONLY) -> str:
+def classify_tool_profile(text: str, default_profile: str = PROFILE_CHAT_ONLY, *, muse_available: bool = False, muse_names=()) -> str:
     """
     Classify user text into a coarse tool profile.
 
@@ -95,6 +96,13 @@ def classify_tool_profile(text: str, default_profile: str = PROFILE_CHAT_ONLY) -
         return default_profile
 
     t = text.lower()
+
+    if muse_available and (
+        re.search(r"\b(muse|муз(?:а|е|у|ой))\b", t)
+        or any(re.search(r"(?<!\w)" + re.escape(name.casefold()) + r"(?!\w)", t.casefold())
+               for name in muse_names if isinstance(name, str) and name.strip())
+    ):
+        return PROFILE_RESEARCH
 
     if re.search(
         r"\b(тише|громче|убав(ь|ить)|прибав(ь|ить)|volume|louder|quieter|turn up|turn down)\b",
@@ -151,7 +159,18 @@ def resolve_tools_for_profile(profile: str, available_tool_names: Iterable[str])
         return available
 
     requested = PROFILE_TOOL_NAMES.get(profile, set())
-    return available.intersection(requested)
+    # Background tasks are accessible in any profile, including a casual
+    # follow-up such as "is it ready?". Only registered tools are exposed.
+    background = {
+        "background_job_status", "read_background_job_answer", "list_background_jobs", "cancel_background_job",
+        "submit_dot_task_job",
+    }
+    if profile == PROFILE_RESEARCH:
+        background.add("submit_nora_test")
+    if profile == PROFILE_CREATIVE:
+        background.add("submit_song_job")
+    background.update("submit_" + name + "_job" for name in requested)
+    return available.intersection(requested | background)
 
 
 def parse_volume_intent(text: str) -> VolumeIntent | None:

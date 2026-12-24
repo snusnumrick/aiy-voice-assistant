@@ -740,7 +740,7 @@ Depth: {depth}
 
     async def save_report_async(self, question: str, answer: str) -> str:
         """Asynchronously save the analysis report to a markdown file."""
-        return self._save_report(question, answer)
+        return await asyncio.to_thread(self._save_report, question, answer)
 
     def _save_report(self, question: str, answer: str) -> str:
         """

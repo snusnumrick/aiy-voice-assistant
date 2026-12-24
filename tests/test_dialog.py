@@ -376,7 +376,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
         session, client, file_context = self.provider_mocks()
         text = "First words " * 5 + "<[small]> " + "more words " * 5
         with patch("src.tts_engine.aiofiles.open", return_value=file_context), patch(
-            "src.dialog.combine_audio_files"
+            "src.tts_synthesis.combine_audio_files"
         ):
             self.assertTrue(await synthesize_with_fallback(
                 session, engine, self.make_tts_engine(), text, "offline.wav", Tone.PLAIN, Language.ENGLISH,
@@ -563,7 +563,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
                         output = str(Path(directory) / "speech.wav")
                         session = Mock()
                         with patch("src.tts_engine.log_tts_usage"), patch(
-                            "src.dialog.combine_audio_files", side_effect=combine
+                            "src.tts_synthesis.combine_audio_files", side_effect=combine
                         ) as combine_audio:
                             result = await synthesize_with_fallback(
                                 session, primary, fallback, text, output,
@@ -588,7 +588,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
     async def test_primary_splits_text_to_its_own_limit(self):
         primary = self.make_tts_engine(250)
         fallback = self.make_tts_engine()
-        with patch("src.dialog.combine_audio_files") as combine_audio:
+        with patch("src.tts_synthesis.combine_audio_files") as combine_audio:
             result = await synthesize_with_fallback(
                 Mock(), primary, fallback, "я" * 501, "speech.wav",
                 Tone.PLAIN, Language.RUSSIAN,
@@ -609,7 +609,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
                 fallback = self.make_tts_engine(max_length)
                 session = Mock()
                 text = "я" * length
-                with patch("src.dialog.combine_audio_files") as combine_audio:
+                with patch("src.tts_synthesis.combine_audio_files") as combine_audio:
                     result = await synthesize_with_fallback(
                         session, primary, fallback, text, "speech.wav",
                         Tone.PLAIN, Language.RUSSIAN,
@@ -641,7 +641,7 @@ class TestDialogModule(unittest.IsolatedAsyncioTestCase):
                 with tempfile.TemporaryDirectory() as directory:
                     output = Path(directory) / "speech.wav"
                     output.write_bytes(b"existing")
-                    with patch("src.dialog.combine_audio_files") as combine_audio:
+                    with patch("src.tts_synthesis.combine_audio_files") as combine_audio:
                         synthesis = synthesize_with_fallback(
                             Mock(), primary, fallback, "я" * 601, str(output),
                             Tone.PLAIN, Language.RUSSIAN,
@@ -683,6 +683,148 @@ class TestDialogManager(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.speech_transcriber_patcher.stop()
         self.combine_audio_files_patcher.stop()
+
+    async def test_job_notice_waits_for_idle_and_marks_only_after_enqueue(self):
+        manager = self.dialog_manager
+        manager.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        manager.response_player.is_playing.return_value = False
+        manager.async_jobs = Mock()
+        job = {"id": "test", "state": "complete"}
+        manager.async_jobs.store.next_notice.side_effect = lambda exclude=(): None if job["id"] in exclude else job
+        manager.job_notifier = AsyncMock(return_value=False)
+        manager.config.get.return_value = "ru"
+        manager._check_job_notice(False)
+        self.assertIsNone(manager.job_notice_task)
+        manager._check_job_notice(True)
+        await manager.job_notice_task
+        manager.async_jobs.store.mark_notified.assert_not_called()
+        manager.next_notice_check = 0
+        manager.job_notifier.return_value = True
+        manager._check_job_notice(True)
+        manager.job_notifier.assert_awaited_once()  # failed notice is cooling down
+        manager.next_notice_check = 0
+        manager.notice_retry_after["test"] = 0
+        manager._check_job_notice(True)
+        await manager.job_notice_task
+        manager.async_jobs.store.mark_notified.assert_called_once_with("test")
+        manager.job_idle = True
+        # On the physical Pi the AIY button begins in UNKNOWN until first edge.
+        manager.button.state = "UNKNOWN"
+        self.assertTrue(manager._can_play_job_notice())
+        manager.button.state = mock_aiy.board.ButtonState.PRESSED
+        self.assertFalse(manager._can_play_job_notice())
+        manager.job_idle = False
+        self.assertFalse(manager._can_play_job_notice())
+
+    async def test_external_notice_uses_natural_answer_and_rechecks_manual_claim(self):
+        from src.async_jobs import JobStore
+        from tempfile import TemporaryDirectory
+        manager = self.dialog_manager
+        manager.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        manager.response_player.is_playing.return_value = False
+        manager.job_idle = True
+        manager.config = {"muse_enabled": True, "muse_eligible_adult_device": True, "muse_name": "Степанида"}
+        manager.tts_engines = {Language.RUSSIAN: Mock()}
+        with TemporaryDirectory() as directory:
+            store = JobStore(Path(directory) / "jobs.db")
+            rid = store.submit("muse_task")
+            store.transition(rid, "queued", "complete", "Полный исходный ответ, ссылки и детали.")
+            manager.async_jobs = SimpleNamespace(store=store)
+            async def stream(job):
+                yield "Степанида говорит: будет дождь."
+            manager.conversation_manager.stream_background_answer = stream
+            job = store.get(rid)
+
+            async def synth(*args):
+                self.assertEqual(args[3], "Степанида говорит: будет дождь.")
+                store.read_answer(rid)
+                return True
+
+            with patch("src.dialog.synthesize_with_fallback", AsyncMock(side_effect=synth)) as synthesis:
+                await manager._announce_job(job)
+                self.assertEqual(store.get(rid)["notified"], 0)
+                self.assertFalse(store.notice_pending(rid))
+                store.finish_manual_reads("Степанида говорит: будет дождь.", manager.config, delivered=True)
+                self.assertEqual(store.get(rid)["notified"], 1)
+                await manager._announce_job(job)
+                synthesis.assert_awaited_once()
+                manager.response_player.add.assert_not_called()
+
+    async def test_shared_synthesis_queue_keeps_one_tts_request_active(self):
+        manager = self.dialog_manager
+        manager.tts_engines = {Language.RUSSIAN: Mock()}
+        started, release = asyncio.Event(), asyncio.Event()
+        active = 0
+        calls = []
+        async def synth(*args):
+            nonlocal active
+            active += 1
+            self.assertEqual(active, 1)
+            calls.append(args[3])
+            try:
+                if len(calls) == 1:
+                    started.set()
+                    await release.wait()
+                return True
+            finally:
+                active -= 1
+        with patch("src.dialog.synthesize_with_fallback", AsyncMock(side_effect=synth)):
+            a, _ = manager.create_synthesis_task(Mock(), {"text":"Первый.", "emotion":None,"language":"ru"},1)
+            b, _ = manager.create_synthesis_task(Mock(), {"text":"Второй.", "emotion":None,"language":"ru"},2)
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.sleep(0)
+            self.assertEqual(calls, ["Первый."])
+            release.set()
+            await asyncio.gather(a,b)
+            self.assertEqual(calls, ["Первый.","Второй."])
+
+    async def test_external_stream_enqueues_first_while_second_synthesizes_and_button_stops(self):
+        from src.async_jobs import JobStore
+        from tempfile import TemporaryDirectory
+        manager = self.dialog_manager
+        manager.button = SimpleNamespace(state=mock_aiy.board.ButtonState.DEPRESSED)
+        manager.response_player.is_playing.return_value = False
+        manager.job_idle = True
+        manager.config = {"muse_enabled": True, "muse_eligible_adult_device": True, "muse_name": "Степанида"}
+        manager.tts_engines = {Language.RUSSIAN: Mock()}
+        with TemporaryDirectory() as directory:
+            store = JobStore(Path(directory) / "jobs.db")
+            rid = store.submit("muse_task")
+            store.transition(rid, "queued", "complete", "Полный исходный ответ.")
+            manager.async_jobs = SimpleNamespace(store=store)
+            async def stream(job):
+                yield "Степанида говорит: будет дождь."
+                yield "Возьми зонт."
+                yield "Третий фрагмент."
+            manager.conversation_manager.stream_background_answer = stream
+            second_started = asyncio.Event()
+            synthesizing = 0
+            max_parallel = 0
+            calls = []
+            async def synth(*args):
+                nonlocal synthesizing, max_parallel
+                synthesizing += 1
+                max_parallel = max(max_parallel, synthesizing)
+                text = args[3]
+                calls.append(text)
+                try:
+                    if len(calls) == 2:
+                        self.assertEqual(manager.response_player.add.call_count, 1)
+                        second_started.set()
+                        await asyncio.Future()
+                    return True
+                finally:
+                    synthesizing -= 1
+            with patch("src.dialog.synthesize_with_fallback", AsyncMock(side_effect=synth)):
+                manager.job_notice_task = asyncio.create_task(manager._announce_job(store.get(rid)))
+                await asyncio.wait_for(second_started.wait(), timeout=2)
+                manager.button.state = mock_aiy.board.ButtonState.PRESSED
+                manager._check_job_notice(False)
+                await asyncio.gather(manager.job_notice_task, return_exceptions=True)
+                self.assertEqual(max_parallel, 1)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(manager.response_player.add.call_count, 1)
+                self.assertEqual(store.get(rid)["notified"], 1)
 
     async def test_process_completed_tasks(self):
         mock_task1 = asyncio.get_running_loop().create_future()

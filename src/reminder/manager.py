@@ -8,6 +8,8 @@ persists updates.
 import datetime as dt
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -49,11 +51,22 @@ class ReminderManager:
 
     def _save(self, reminders: list[ReminderRecord]) -> None:
         payload = [reminder.to_storage() for reminder in reminders]
+        temporary = None
         try:
-            with self.file_path.open("w", encoding="utf-8") as f:
+            # Queue and scheduler are separate stores. Never truncate the only
+            # copy of the schedule if the process stops between them.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                    dir=self.file_path.parent, prefix=".reminders-", delete=False) as f:
+                temporary = Path(f.name)
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, self.file_path)
         except Exception as e:
             logger.error(f"Failed to save reminders to {self.file_path}: {e}")
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
 
     def _normalize_datetime(self, value: dt.datetime) -> dt.datetime:
         if value.tzinfo is None:
@@ -146,7 +159,7 @@ class ReminderManager:
             logger.debug("Removed %d expired reminders from %s", removed, self.file_path)
         return removed
 
-    def check_due(self, now: dt.datetime) -> list[ReminderRecord]:
+    def check_due(self, now: dt.datetime, on_due=None) -> list[ReminderRecord]:
         now = self._normalize_datetime(now)
         reminders = self._load()
         due: list[ReminderRecord] = []
@@ -158,7 +171,16 @@ class ReminderManager:
 
             reminder_time = self._normalize_datetime(reminder.time)
             if reminder_time <= now:
-                due.append(reminder)
+                # Queue exactly this occurrence before advancing the legacy
+                # parent schedule. Retry safely if the durable write fails.
+                occurrence = ReminderRecord.from_data(reminder.to_storage())
+                if on_due is not None:
+                    try:
+                        on_due(occurrence)
+                    except Exception as exc:
+                        logger.warning("Could not queue due reminder (%s)", type(exc).__name__)
+                        continue
+                due.append(occurrence)
                 if reminder.recurring:
                     next_time = self._next_daily_time(reminder_time)
                     reminder.time = next_time

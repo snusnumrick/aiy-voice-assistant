@@ -77,6 +77,33 @@ class TestLyricsTool(unittest.TestCase):
         messages = model.get_response.call_args.args[0]
         self.assertIn("Existing lyrics:\nOld opening line", messages[1]["content"])
 
+    @patch("src.lyrics_tool.OpenAIModel")
+    def test_shipped_astra_high_configuration(self, model_class):
+        model_class.return_value.get_response.return_value = "[Verse]\nA red cup"
+        config = Config(user_config_file="__missing_user__.json")
+        tool = LyricsTool(config)
+        result = asyncio.run(tool.generate_lyrics_async({"intent": "Write a song"}))
+        self.assertEqual(result, "[Verse]\nA red cup")
+        model_class.assert_called_once_with(
+            config, model_id="gpt-6.3-astra", reasoning_effort="high",
+            api="responses", max_tokens=16384, usage_label="Lyrics",
+        )
+        model_class.return_value.get_response.assert_called_once()
+        self.assertEqual(model_class.return_value.get_response.call_args.kwargs["reasoning_effort"], "high")
+        self.assertEqual(config.get("lyrics_timeout"), 300)
+        self.assertEqual(config.get("music_lights_llm_provider"), "gemini")
+        self.assertEqual(config.get("music_lights_llm_model"), "gemini-3.1-pro-preview")
+
+    @patch("src.lyrics_tool.LyricsTool._get_model")
+    def test_minimal_prompt_retains_format_and_child_requirements(self, get_model):
+        get_model.return_value.get_response.return_value = "[Verse]\nпоДАрок"
+        tool = LyricsTool(self._config(lyrics_model="test", lyrics_prompt_mode="minimal"))
+        asyncio.run(tool.generate_lyrics_async({"intent": "Песня про подарок", "audience": "child"}))
+        system = get_model.return_value.get_response.call_args.args[0][0]["content"]
+        self.assertIn("поДАрок", system)
+        self.assertIn("Не включай курение", system)
+        self.assertNotIn("цельный маленький мир", system)
+
     @patch("src.lyrics_tool.OpenRouterModel")
     def test_generates_lyrics_with_openrouter_model_from_config(self, model_class):
         model = MagicMock()

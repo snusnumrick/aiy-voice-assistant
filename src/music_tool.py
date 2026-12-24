@@ -4,11 +4,16 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import tempfile
+import uuid
 import time
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
+from urllib.parse import urlparse
 
 import aiohttp
 import requests
@@ -33,6 +38,12 @@ if TYPE_CHECKING:
     from src.ai_models_with_tools import Tool
 
 logger = logging.getLogger(__name__)
+_DEFER_MUSIC_PLAYBACK = ContextVar("defer_music_playback", default=False)
+
+
+def _music_success_prefix():
+    return ("Music generated and saved (not playing)."
+            if _DEFER_MUSIC_PLAYBACK.get() else "Music generated and playing.")
 
 try:
     from pydub import AudioSegment
@@ -45,6 +56,7 @@ except ImportError:
 
 try:
     from mutagen.id3 import COMM, ID3, TALB, TCOM, TCON, TDRC, TENC, TIT2, TLEN, TPE1, TPE2, USLT
+    from mutagen.mp3 import MP3
 
     HAS_MUTAGEN = True
 except ImportError:
@@ -341,14 +353,44 @@ class MusicTool(ABC):
         scored.sort(reverse=True)
         return [path for _score, _mtime, path in scored]
 
+    def _decode_mp3_to_wav(self, source: Path, target: Path) -> None:
+        """Decode straight to disk, without allocating the full PCM in Python."""
+        started_at = time.monotonic()
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            try:
+                subprocess.run(
+                    [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                     "-i", str(source), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", str(target)],
+                    check=True, capture_output=True, timeout=300,
+                )
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+            decoder = "ffmpeg"
+        elif HAS_PYDUB:
+            AudioSegment.from_mp3(source).export(target, format="wav")
+            decoder = "pydub"
+        else:
+            raise RuntimeError("Neither ffmpeg nor pydub is installed")
+        logger.info("Music PCM decoded: decoder=%s elapsed_sec=%.2f", decoder,
+                    time.monotonic() - started_at)
+
     def _decode_existing_audio(self, path: Path) -> Path:
         playback_path = path
         if path.suffix.lower() != ".wav":
-            if not HAS_PYDUB:
-                raise RuntimeError("pydub is not installed")
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_file:
                 playback_path = Path(temp_file.name)
-            AudioSegment.from_file(path).export(playback_path, format="wav")
+            try:
+                if path.suffix.lower() == ".mp3":
+                    self._decode_mp3_to_wav(path, playback_path)
+                else:
+                    if not HAS_PYDUB:
+                        raise RuntimeError("pydub is not installed")
+                    AudioSegment.from_file(path).export(playback_path, format="wav")
+            except Exception:
+                playback_path.unlink(missing_ok=True)
+                raise
             self._cleanup_files.append(str(playback_path))
 
         return playback_path
@@ -404,7 +446,7 @@ class MusicTool(ABC):
     def _save_generated_audio(self, audio_data: bytes, prompt: str) -> Path:
         timestamp = int(time.time())
         safe_prompt = self._safe_prompt_fragment(prompt)
-        mp3_path = self.music_dir / f"{self.filename_prefix}_{timestamp}_{safe_prompt}.mp3"
+        mp3_path = self.music_dir / f"{self.filename_prefix}_{timestamp}_{uuid.uuid4().hex[:8]}_{safe_prompt}.mp3"
 
         with open(mp3_path, "wb") as handle:
             handle.write(audio_data)
@@ -471,9 +513,13 @@ class MusicTool(ABC):
             audio_tag.add(TALB(encoding=3, text=["Generated Music"]))
             audio_tag.add(TCON(encoding=3, text=[self.metadata_genre]))
             audio_tag.add(TDRC(encoding=3, text=[time.strftime("%Y")]))
-            if HAS_PYDUB:
-                duration_ms = len(AudioSegment.from_mp3(mp3_path))
+            try:
+                # Read the MPEG frame headers instead of decoding the whole track
+                # once for metadata and then again for actual playback.
+                duration_ms = round(MP3(mp3_path).info.length * 1000)
                 audio_tag.add(TLEN(encoding=3, text=[str(duration_ms)]))
+            except Exception as exc:
+                logger.warning("Could not read MP3 duration for metadata: %s", exc)
             audio_tag.add(TENC(encoding=3, text=["Cubic"]))
             if lyrics:
                 audio_tag.add(USLT(encoding=3, lang=language, desc="AI-generated lyrics", text=lyrics))
@@ -492,7 +538,10 @@ class MusicTool(ABC):
                 try:
                     # Recheck after design finishes; a changed plan invalidates this cache.
                     if load_cached_light_track(source_path) is None:
+                        started_at = time.monotonic()
                         analysis = analyze_music_audio(wav_path)
+                        logger.info("Music light audio analysis elapsed_sec=%.2f",
+                                    time.monotonic() - started_at)
                 except Exception as exc:
                     logger.warning("Cannot analyze music lights for %s: %s", source_path, exc)
                     # Preserve ordinary playback without repeating a failed analysis.
@@ -524,13 +573,9 @@ class MusicTool(ABC):
         return emotion
 
     def _decode_generated_audio(self, mp3_path: Path) -> Path:
-        if not HAS_PYDUB:
-            raise RuntimeError("pydub is not installed")
-
         logger.info("Decoding MP3 to WAV for playback")
-        mp3_audio = AudioSegment.from_mp3(mp3_path)
         wav_path = mp3_path.with_suffix(".wav")
-        mp3_audio.export(wav_path, format="wav")
+        self._decode_mp3_to_wav(mp3_path, wav_path)
 
         self._cleanup_files.append(str(wav_path))
         return wav_path
@@ -557,13 +602,17 @@ class MusicTool(ABC):
             mp3_path, prompt=prompt, lyrics=lyrics, comment_lines=comment_lines, title=title
         )
         self._refresh_music_library()
-        if queue_audio:
+        if queue_audio and not _DEFER_MUSIC_PLAYBACK.get():
             self._queue_generated_audio(mp3_path, emotion)
         return mp3_path
 
     async def _process_generated_audio_async(self, **kwargs) -> Path:
         """Prepare design and audio concurrently, then queue the completed light score."""
         path = await asyncio.to_thread(self._process_generated_audio, **kwargs, queue_audio=False)
+        if _DEFER_MUSIC_PLAYBACK.get():
+            # Background work saves the existing provider result; never seize
+            # the speaker or spend CPU decoding/analysing before playback.
+            return path
         wav_path, analysis = await self._prepare_music_audio(path, self._decode_generated_audio)
         emotion = await asyncio.to_thread(
             self._music_light_emotion, wav_path, path, kwargs.get("emotion"), analysis
@@ -571,6 +620,23 @@ class MusicTool(ABC):
         self.response_player.add_music((emotion, str(wav_path), "generated music"))
         logger.info("Added to playback queue: %s", wav_path)
         return path
+
+    async def generate_music_background_async(self, parameters: dict) -> str:
+        """Use the selected provider, saving its result without starting playback."""
+        token = _DEFER_MUSIC_PLAYBACK.set(True)
+        try:
+            result = await self.generate_music_async(parameters)
+            if not isinstance(result, str) or not result.startswith(_music_success_prefix()):
+                return json.dumps({"ok": False})
+            match = re.search(r"Local MP3: ([^\n]+)", result)
+            if match is None:
+                return json.dumps({"ok": False})
+            path = Path(match.group(1)).resolve()
+            if not path.is_file() or not path.is_relative_to(self.music_dir.resolve()):
+                return json.dumps({"ok": False})
+            return json.dumps({"ok": True, "saved_name": path.stem}, ensure_ascii=False)
+        finally:
+            _DEFER_MUSIC_PLAYBACK.reset(token)
 
     def _cleanup_temp_files(self) -> None:
         """Keep only the most recent 50 temp files."""
@@ -729,7 +795,7 @@ class MiniMaxMusicTool(MusicTool):
                 ],
             )
             return (
-                "Music generated and playing. "
+                f"{_music_success_prefix()} "
                 f"Download URL (valid 24h): {audio_url}\nLocal MP3: {mp3_path}"
             )
         except aiohttp.ClientResponseError as exc:
@@ -861,7 +927,7 @@ class GeminiMusicTool(MusicTool):
                 ],
             )
 
-            result_msg = f"Music generated and playing. Local MP3: {mp3_path}"
+            result_msg = f"{_music_success_prefix()} Local MP3: {mp3_path}"
             if lyrics_text:
                 result_msg += f"\nGenerated lyrics/description:\n{lyrics_text}"
             return result_msg
@@ -996,7 +1062,7 @@ class ElevenLabsMusicTool(MusicTool):
                 emotion=parameters.get("emotion"),
                 comment_lines=["Generated by ElevenLabs Music", f"Model: {model}"],
             )
-            return f"Music generated and playing. Local MP3: {mp3_path}"
+            return f"{_music_success_prefix()} Local MP3: {mp3_path}"
         except NonRetryableError as exc:
             logger.error("%s", exc)
             return f"Error: {exc}"
@@ -1011,6 +1077,195 @@ class ElevenLabsMusicTool(MusicTool):
             return f"Error generating music: {exc}"
 
 
+
+class MurekaMusicTool(MusicTool):
+    """Mureka 9.5 through fal's durable queue, with a single paid submission."""
+
+    SONG_ENDPOINT = "mureka/v9.5/generate/song"
+    INSTRUMENTAL_ENDPOINT = "mureka/v9.5/generate/instrumental"
+    QUEUE_URL = "https://queue.fal.run"
+    ESTIMATED_PRICE_USD = 0.15  # supplied lyrics or dedicated instrumental endpoint
+
+    def __init__(self, config: Config, response_player):
+        super().__init__(config, response_player)
+        self.api_key = (os.environ.get("FAL_KEY") or "").strip() or None
+
+    @property
+    def provider_display_name(self) -> str:
+        return "Mureka 9.5 (fal), with ElevenLabs fallback"
+
+    @property
+    def required_api_key_env_var(self) -> str:
+        return "FAL_KEY"
+
+    @property
+    def filename_prefix(self) -> str:
+        return "mureka_music"
+
+    @property
+    def metadata_artist_name(self) -> str:
+        return "Mureka 9.5"
+
+    def tool_definition(self) -> "Tool":
+        from src.ai_models_with_tools import ToolParameter
+
+        definition = super().tool_definition()
+        definition.parameters.append(ToolParameter(
+            name="gender", type="string",
+            description="Optional preferred vocal gender, male or female; omit for instrumentals.",
+        ))
+        definition.rule_instructions["english"] += (
+            " Keep the style prompt under 1024 characters and pass the complete lyrics separately "
+            "(up to 5000 characters); omit lyrics only for instrumentals. If a Mureka result says "
+            "a paid generation may already exist, do not call generate_music again automatically. "
+            "Explain the uncertainty and wait for the user's explicit new-generation request."
+        )
+        definition.rule_instructions["russian"] += (
+            " Описание стиля — до 1024 знаков, полный текст отдельно — до 5000 знаков; "
+            "оставь lyrics пустым только для инструментальной музыки. Если результат Mureka "
+            "говорит, что платный запрос мог быть принят, не повторяй generate_music автоматически. "
+            "Объясни неопределённость и дождись явной просьбы пользователя о новой генерации."
+        )
+        return definition
+
+    async def _fallback(self, parameters: dict, reason: str) -> str:
+        # Never run a second paid provider if fal may already have accepted a job.
+        logger.warning("Mureka unavailable before acceptance (%s); using ElevenLabs fallback", reason)
+        fallback = ElevenLabsMusicTool(self.config, self.response_player)
+        fallback.music_dir = self.music_dir
+        params = dict(parameters)
+        params.pop("model", None)
+        result = await fallback.generate_music_async(params)
+        return result if result.startswith("Error:") else f"{result} (ElevenLabs fallback: {reason})"
+
+    @staticmethod
+    def _queue_url_is_trusted(url: str) -> bool:
+        parsed = urlparse(url)
+        return parsed.scheme == "https" and parsed.netloc == "queue.fal.run"
+
+    @staticmethod
+    def _media_url_is_trusted(url: str) -> bool:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        return (
+            parsed.scheme == "https" and not parsed.username and not parsed.password
+            and (host == "fal.media" or host.endswith(".fal.media"))
+        )
+
+    async def generate_music_async(self, parameters: dict) -> str:
+        prompt = self._prompt_from_parameters(parameters)
+        lyrics = str(parameters.get("lyrics", "") or "")
+        has_lyrics = bool(lyrics.strip())
+        if not prompt or len(prompt) > 1024:
+            return "Error: Mureka requires a style prompt of 1–1024 characters"
+        if len(lyrics) > 5000:
+            return "Error: Mureka lyrics must not exceed 5000 characters"
+        model = str(parameters.get("model") or "mureka-9.5").strip().lower()
+        if model not in ("mureka-9.5", "mureka/v9.5", "mureka", "fal"):
+            return "Error: configured Mureka model is 9.5; use it or change the provider in config"
+
+        endpoint = self.SONG_ENDPOINT if has_lyrics else self.INSTRUMENTAL_ENDPOINT
+        # Using a separate instrumental endpoint avoids prompt-to-song automatic lyrics
+        # ($0.50/song) and keeps the $0.15 per-track estimate.
+        payload = {"prompt": prompt, "num_outputs": 1, "output_format": "mp3"}
+        if has_lyrics:
+            payload["lyrics"] = lyrics
+            duration = self.config.get("mureka_music_duration")
+            if duration is not None:
+                if isinstance(duration, bool) or not isinstance(duration, int) or not 120 <= duration <= 300:
+                    return "Error: mureka_music_duration must be an integer between 120 and 300 seconds"
+                payload["duration"] = duration
+            gender = parameters.get("gender") or self.config.get("mureka_music_gender")
+            if gender is not None:
+                if gender not in ("male", "female"):
+                    return "Error: Mureka vocal gender must be male or female"
+                payload["gender"] = gender
+
+        if not self.api_key:
+            return await self._fallback(parameters, "FAL_KEY missing")
+        timeout = self.config.get("mureka_music_timeout", 600)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            return "Error: mureka_music_timeout must be positive"
+
+        started = time.monotonic()
+        request_id = None
+        headers = {"Authorization": f"Key {self.api_key}", "Content-Type": "application/json"}
+        logger.info("Generating music: provider=Mureka 9.5 model=%s estimated_cost_usd=%.2f",
+                    endpoint, self.ESTIMATED_PRICE_USD)
+        logger.info("Music style prompt:\n%s", prompt)
+        try:
+            async with aiohttp.ClientSession() as session:
+                # No POST retries: a transport failure can mean a paid job was accepted.
+                async with session.post(
+                    f"{self.QUEUE_URL}/{endpoint}", headers=headers, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=min(timeout, 30)), allow_redirects=False,
+                ) as response:
+                    if response.status in (401, 402, 403, 429):
+                        return await self._fallback(parameters, f"fal rejected submission (HTTP {response.status})")
+                    if not 200 <= response.status < 300:
+                        return f"Error: fal submission returned HTTP {response.status}; no automatic retry"
+                    job = await response.json()
+                request_id = str(job["request_id"])
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+                    raise ValueError("Invalid fal request ID")
+                status_url = str(job["status_url"])
+                result_url = str(job["response_url"])
+                if not self._queue_url_is_trusted(status_url) or not self._queue_url_is_trusted(result_url):
+                    raise ValueError("Untrusted fal queue URL")
+                logger.info("Mureka queued: request_id=%s", request_id)
+
+                async def fetch_json(url):
+                    async with session.get(url, headers=headers, allow_redirects=False,
+                                           timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                        if not 200 <= resp.status < 300:
+                            raise NonRetryableError(f"fal job lookup HTTP {resp.status}")
+                        return await resp.json()
+
+                async def wait_result():
+                    while True:
+                        status = (await fetch_json(status_url)).get("status")
+                        if status == "COMPLETED":
+                            return await fetch_json(result_url)
+                        if status not in ("IN_QUEUE", "IN_PROGRESS"):
+                            raise NonRetryableError("fal job did not complete successfully")
+                        await asyncio.sleep(2)
+
+                output = await asyncio.wait_for(wait_result(), timeout=timeout)
+                audio = output.get("audio") or {}
+                media_url = str(audio.get("url") or "")
+                if not self._media_url_is_trusted(media_url):
+                    raise ValueError("No trusted fal audio URL returned")
+                # Download public CDN media without ever forwarding FAL_KEY.
+                async with session.get(media_url, allow_redirects=False,
+                                       timeout=aiohttp.ClientTimeout(total=60)) as response:
+                    if not 200 <= response.status < 300:
+                        raise NonRetryableError(f"fal audio download HTTP {response.status}")
+                    audio_data = await response.read()
+                if not audio_data:
+                    raise ValueError("No audio data received from fal")
+
+            elapsed = time.monotonic() - started
+            logger.info("Mureka music received: request_id=%s elapsed_s=%.2f estimated_cost_usd=%.2f",
+                        request_id, elapsed, self.ESTIMATED_PRICE_USD)
+            mp3_path = await self._process_generated_audio_async(
+                title=parameters.get("title", ""), audio_data=audio_data, prompt=prompt,
+                lyrics=lyrics, emotion=parameters.get("emotion"),
+                comment_lines=["Generated by Mureka 9.5 via fal", f"Model: {endpoint}",
+                               f"Request ID: {request_id}", f"Generation time: {elapsed:.2f} seconds",
+                               f"Estimated cost: USD {self.ESTIMATED_PRICE_USD:.2f}"],
+            )
+            return f"{_music_success_prefix()} Local MP3: {mp3_path}"
+        except Exception as exc:
+            # Do not log URLs, response bodies, headers or credentials from provider errors.
+            logger.error("Mureka generation failed: request_id=%s error_type=%s",
+                         request_id or "unknown", type(exc).__name__)
+            return (
+                "Error: Mureka generation could not be confirmed or retrieved. "
+                f"Request ID: {request_id or 'unknown'}. "
+                "No automatic fallback or retry because a paid generation may already exist."
+            )
+
+
 def normalize_music_provider(provider: Optional[str]) -> str:
     normalized = str(provider or "minimax").strip().lower()
     if normalized in {"minimax", "mini max"}:
@@ -1019,8 +1274,10 @@ def normalize_music_provider(provider: Optional[str]) -> str:
         return "gemini"
     if normalized in {"elevenlabs", "eleven labs", "eleven_labs"}:
         return "elevenlabs"
+    if normalized in {"mureka", "mureka-9.5", "fal"}:
+        return "mureka"
     raise ValueError(
-        f"Unsupported music_tool_provider: {provider}. Expected 'gemini', 'minimax', or 'elevenlabs'."
+        f"Unsupported music_tool_provider: {provider}. Expected 'gemini', 'minimax', 'elevenlabs', or 'mureka'."
     )
 
 
@@ -1030,6 +1287,12 @@ def create_music_tool(config: Config, response_player) -> MusicTool:
         return GeminiMusicTool(config, response_player)
     if provider == "elevenlabs":
         return ElevenLabsMusicTool(config, response_player)
+    if provider == "mureka":
+        if not (os.environ.get("FAL_KEY") or "").strip():
+            logger.warning("FAL_KEY missing at startup; selecting ElevenLabs without initializing Mureka")
+            return ElevenLabsMusicTool(config, response_player)
+        logger.info("Music provider selected at startup: Mureka 9.5 (fal)")
+        return MurekaMusicTool(config, response_player)
     return MiniMaxMusicTool(config, response_player)
 
 

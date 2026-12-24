@@ -307,3 +307,133 @@ def test_backend_quota_failure_is_not_replayed():
                 "event":{"type": "response.failed", "response":{"error":{"code":"credit_balance_exhausted"}}}
             })
     asyncio.run(check())
+
+
+def test_background_completion_is_native_commentary_after_quiet_and_ack(tmp_path):
+    import json
+    import time
+    from types import SimpleNamespace
+    from aiohttp import WSMsgType
+    from src.async_jobs import JobStore
+
+    async def check():
+        store = JobStore(tmp_path / "jobs.db")
+        rid = store.submit("wise_wizard")
+        store.transition(rid, "queued", "complete", "private answer must not be sent")
+        session = live.OpenAILiveSession(
+            {"live_job_notice_quiet_seconds": 0.01}, AsyncMock(), Mock(), job_store=store)
+        ws = AsyncMock()
+        session.output_sounding = True
+        session.last_activity = session.last_mic_sound = time.monotonic() - 10
+        task = asyncio.create_task(session._send_job_notices(ws))
+        await asyncio.sleep(0.05)
+        ws.send_json.assert_not_awaited()
+        session.output_sounding = False
+        await asyncio.sleep(0.55)
+        event = ws.send_json.call_args.args[0]
+        assert event["type"] == "session.commentary.append"
+        assert event["delegation_id"] is None
+        assert "Wizard" in event["content"]
+        assert "private answer" not in event["content"]
+        assert store.next_notice()["id"] == rid
+        async def incoming():
+            yield SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps({
+                "type": "session.commentary.appended", "client_event_id": event["event_id"]}))
+        await session._receive(incoming())
+        # Commentary acceptance is not playback. Only observed matching
+        # transcript and drained audio may consume an occurrence.
+        assert store.next_notice()["id"] == rid
+        assert session.job_notice_accepted["id"] == rid
+        session.audio.play.return_value = True
+        session.audio.end_turn.return_value = True
+        from src.async_jobs import notice_spoken_text
+        session._transcript("session.output_transcript.delta", {"delta": notice_spoken_text(store.next_notice())})
+        await session._play(b"\x01\x00" * 240)
+        await session._play(bytes(24000))
+        assert store.next_notice() is None
+        session.closing = True
+        await task
+        ws.send_json.assert_awaited_once()
+    asyncio.run(check())
+
+
+def test_live_ack_then_close_leaves_reminder_pending(tmp_path):
+    import datetime as dt
+    import json
+    import time
+    from types import SimpleNamespace
+    from aiohttp import WSMsgType
+    from src.async_jobs import JobStore
+    from src.reminder import ReminderRecord
+    async def check():
+        store = JobStore(tmp_path / "jobs.db")
+        reminder = ReminderRecord.from_data({"id":"fixture","time":"2026-12-24T12:00:00Z","message":"Fixture"})
+        rid = store.enqueue_reminder(reminder)
+        session = live.OpenAILiveSession({"live_job_notice_quiet_seconds":0.01}, AsyncMock(), Mock(), job_store=store)
+        ws = AsyncMock()
+        session.last_activity = session.last_mic_sound = time.monotonic()-10
+        task = asyncio.create_task(session._send_job_notices(ws))
+        await asyncio.sleep(0.05)
+        event = ws.send_json.call_args.args[0]
+        assert "Fixture" in event["content"]
+        async def incoming():
+            for data in ({"type":"session.commentary.appended","client_event_id":event["event_id"]},
+                         {"type":"session.closed"}):
+                yield SimpleNamespace(type=WSMsgType.TEXT,data=json.dumps(data))
+        await session._receive(incoming())
+        assert store.next_notice()["id"] == rid
+        session.closing = True
+        await task
+        assert JobStore(tmp_path / "jobs.db").next_notice()["id"] == rid
+    asyncio.run(check())
+
+
+def test_live_muse_answer_uses_same_full_result_event_as_nora(tmp_path):
+    import time
+    from src.async_jobs import JobStore
+
+    async def check():
+        store = JobStore(tmp_path / "jobs.db")
+        rid = store.submit("muse_task")
+        answer = "Публичная информация. " * 80 + "Последняя строка."
+        store.transition(rid, "queued", "complete", answer)
+        session = live.OpenAILiveSession({
+            "live_job_notice_quiet_seconds": 0.01, "muse_name": "Степанида",
+            "muse_enabled": True, "muse_eligible_adult_device": True,
+        }, AsyncMock(), Mock(), job_store=store)
+        ws = AsyncMock()
+        session.last_activity = session.last_mic_sound = time.monotonic() - 10
+        task = asyncio.create_task(session._send_job_notices(ws))
+        try:
+            await asyncio.sleep(0.05)
+            event = ws.send_json.call_args.args[0]
+            assert event["type"] == "session.commentary.append"
+            assert answer in event["content"]
+            assert "Степанида" in event["content"]
+            assert session.job_notice_events[event["event_id"]]["paraphrasable"]
+            assert store.next_notice()["id"] == rid
+        finally:
+            session.closing = True
+            await task
+    asyncio.run(check())
+
+
+def test_manual_external_result_waits_for_live_audio_drain(tmp_path):
+    from src.async_jobs import JobStore
+    async def check():
+        store = JobStore(tmp_path / "jobs.db")
+        rid = store.submit("muse_task")
+        store.transition(rid, "queued", "complete", "Завтра ожидается дождь.")
+        cfg = {"muse_enabled": True, "muse_eligible_adult_device": True, "muse_name": "Степанида"}
+        audio = AsyncMock()
+        audio.play.return_value = True
+        audio.end_turn.return_value = True
+        session = live.OpenAILiveSession(cfg, audio, Mock(), job_store=store)
+        store.read_answer(rid)
+        assert not store.notice_pending(rid) and store.get(rid)["notified"] == 0
+        session._transcript("session.output_transcript.delta", {"delta": "Степанида говорит, завтра будет дождь."})
+        await session._play(b"\x01\x00" * 240)
+        assert store.get(rid)["notified"] == 0
+        await session._play(bytes(24000))
+        assert store.get(rid)["notified"] == 1
+    asyncio.run(check())

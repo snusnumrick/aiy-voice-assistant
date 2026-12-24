@@ -339,3 +339,29 @@ def test_thinking_playback_can_be_interrupted_while_audio_write_is_waiting():
         audio.end_turn.assert_not_awaited()
 
     asyncio.run(exercise())
+
+
+def test_opt_in_native_job_notice_waits_for_idle(tmp_path):
+    import time
+    from src.async_jobs import JobStore
+    async def check():
+        store = JobStore(tmp_path / "jobs.db")
+        rid = store.submit("muse_task")
+        store.transition(rid, "queued", "complete", "private result")
+        session = live.GeminiLiveSession({"gemini_live_job_notices": True,
+                                          "live_job_notice_quiet_seconds": 0.01},
+                                         [], AsyncMock(), "Cubie", Mock(), job_store=store)
+        ws = AsyncMock()
+        session.last_job_activity = time.monotonic() - 10
+        task = asyncio.create_task(session._send_job_notices(ws))
+        await asyncio.sleep(0.05)
+        ws.send_json.assert_not_awaited()
+        session.job_notice_idle = True
+        await asyncio.sleep(0.55)
+        payload = ws.send_json.call_args.args[0]
+        assert "Muse" in payload["realtimeInput"]["text"]
+        assert "private result" not in payload["realtimeInput"]["text"]
+        assert store.next_notice()["id"] == rid
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(check())

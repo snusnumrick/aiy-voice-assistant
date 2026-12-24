@@ -1,6 +1,7 @@
 import asyncio
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from src.ai_models import (
     AIModel,
@@ -9,6 +10,7 @@ from src.ai_models import (
     MessageModel,
     OpenAIModel,
     OpenRouterModel,
+    TruncatedResponseError,
     PerplexityModel,
     normalize_messages,
 )
@@ -100,6 +102,47 @@ class TestAIModels(unittest.TestCase):
             }],
         }
         self.assertEqual(GeminiAIModel._rest_response_text(result), "Он ждёт.")
+
+    @patch("openai.OpenAI")
+    def test_lyrics_logs_actual_usage_and_estimated_cost(self, sdk):
+        config = Config(openai_response_cost_rates={"gpt-6.3-astra": {
+            "input": 8.0, "cached_input": 0.4, "output": 40.0}})
+        model = OpenAIModel(config, model_id="gpt-6.3-astra", api="responses",
+                            max_tokens=16384, usage_label="Lyrics")
+        sdk.return_value.responses.create.return_value = SimpleNamespace(
+            status="completed", output=[SimpleNamespace(type="message", content=[
+                SimpleNamespace(type="output_text", text="Song")])],
+            usage=SimpleNamespace(input_tokens=1000, output_tokens=2000,
+                input_tokens_details=SimpleNamespace(cached_tokens=500),
+                output_tokens_details=SimpleNamespace(reasoning_tokens=1500)))
+        with self.assertLogs(level="INFO") as logged:
+            self.assertEqual(model.get_response([{"role": "user", "content": "Write"}], "high"), "Song")
+        line = " ".join(logged.output)
+        self.assertIn("elapsed_sec=", line)
+        self.assertIn("reasoning_tokens=1500", line)
+        self.assertIn("estimated_cost_usd=$0.084200", line)
+
+    @patch("openai.OpenAI")
+    def test_astra_responses_reasoning_item_and_token_budget(self, sdk):
+        model = OpenAIModel(self.config, model_id="gpt-6.3-astra", max_tokens=32768, api="responses")
+        sdk.return_value.responses.create.return_value = SimpleNamespace(
+            status="completed", output=[
+                SimpleNamespace(type="reasoning"),
+                SimpleNamespace(type="message", content=[
+                    SimpleNamespace(type="output_text", text="Song")
+                ]),
+            ],
+        )
+        self.assertEqual(model.get_response([{"role": "user", "content": "Write"}], "high"), "Song")
+        kwargs = sdk.return_value.responses.create.call_args.kwargs
+        self.assertEqual(kwargs["reasoning"], {"effort": "high"})
+        self.assertEqual(kwargs["max_output_tokens"], 32768)
+        self.assertEqual(kwargs["model"], "gpt-6.3-astra")
+        sdk.return_value.responses.create.return_value = SimpleNamespace(
+            status="incomplete", incomplete_details=SimpleNamespace(reason="max_output_tokens")
+        )
+        with self.assertRaises(TruncatedResponseError):
+            model.get_response([{"role": "user", "content": "Write"}], "high")
 
     @patch('openai.OpenAI')
     @patch('openai.AsyncOpenAI')

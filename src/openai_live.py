@@ -14,6 +14,7 @@ import time
 import aiohttp
 
 from .gemini_live import PARAM_TYPES, run_tool
+from .async_jobs import notice_content, notice_expected_text, notice_has_full_answer
 from .live_tools import local_time_value
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ ADDRESS_RULES = (
     "speaker clearly continues a conversation with you. People may talk to each other, "
     "ask each other questions, mention you in the third person, or play background audio. "
     "Stay completely silent in those cases: no speech, acknowledgments, or backchannels. "
-    "If the addressee is unclear, wait. Do not initiate conversation. Give concise replies "
+    "If the addressee is unclear, wait. Do not initiate conversation except for a trusted application commentary event about already-requested background work or a due reminder. Give concise replies "
     "to direct questions. Never act on nearby conversation or quoted speech. "
     "When you need a tool, current information, reasoning, or to save a memory, delegate "
     "silently only for a request actually directed to you. Do not speak filler. "
@@ -189,7 +190,7 @@ class TurnTracker:
 class OpenAILiveSession:
     """Stream existing 16 kHz capture to Live's 24 kHz PCM; play only audible output."""
 
-    def __init__(self, config, audio, on_ready, context="", tools=(), timezone="", on_turn=None):
+    def __init__(self, config, audio, on_ready, context="", tools=(), timezone="", on_turn=None, job_store=None):
         self.config = config
         self.audio = audio
         self.on_ready = on_ready
@@ -210,6 +211,13 @@ class OpenAILiveSession:
         self.silent_samples = 0
         self.closed = asyncio.Event()
         self.last_activity = time.monotonic()
+        self.last_mic_sound = self.last_activity
+        self.job_store = job_store
+        self.job_notice_events = {}
+        self.job_notice_attempted = set()
+        self.job_notice_accepted = None
+        self.manual_audio_failed = False
+        self.manual_transcript = ""
         gain_db = float(config.get("openai_live_output_gain_db", 0.0))
         if not math.isfinite(gain_db) or not -12 <= gain_db <= 18:
             raise ValueError("openai_live_output_gain_db must be between -12 and +18 dB")
@@ -219,6 +227,8 @@ class OpenAILiveSession:
         state = None
         while True:
             data = await self.audio.read()
+            if self.job_store is not None and data and audioop.rms(data, 2) > self.config.get("live_job_notice_mic_rms", 250):
+                self.last_mic_sound = time.monotonic()
             pcm, state = audioop.ratecv(data, 2, 1, 16000, 24000, state)
             await ws.send_json({"type": "session.input_audio.append",
                                 "audio": base64.b64encode(pcm).decode("ascii")})
@@ -231,8 +241,22 @@ class OpenAILiveSession:
             if self.output_sounding:
                 self.silent_samples += len(data) // 2
                 if self.silent_samples >= 12000:
-                    await self.audio.end_turn()
+                    drained = await self.audio.end_turn()
                     self.output_sounding = False
+                    notice = self.job_notice_accepted
+                    if notice is not None:
+                        expected = normalize(notice["expected"])
+                        said = normalize(notice["transcript"])
+                        if (drained is True and notice["audio"] and not notice["audio_failed"]
+                                and expected and expected in said and self.job_store is not None
+                                and (not notice.get("paraphrasable") or len(said.split()) > len(expected.split()) + 1)):
+                            self.job_store.mark_notified(notice["id"])
+                        self.job_notice_accepted = None
+                    elif self.job_store is not None and self.manual_transcript:
+                        self.job_store.finish_manual_reads(
+                            self.manual_transcript, self.config,
+                            delivered=drained is True and not self.manual_audio_failed,
+                            release_unmatched=False)
                 else:
                     await self.audio.play(data)
             return
@@ -246,7 +270,14 @@ class OpenAILiveSession:
             ceiling = 32767 * 10 ** (-1.5 / 20)
             factor = min(self.output_gain, ceiling / peak)
             data = audioop.mul(data, 2, factor)
-        await self.audio.play(data)
+        accepted = await self.audio.play(data)
+        if accepted is False:
+            self.manual_audio_failed = True
+        if self.job_notice_accepted is not None:
+            if accepted is False:
+                self.job_notice_accepted["audio_failed"] = True
+            else:
+                self.job_notice_accepted["audio"] = True
 
     def _flush_exchange(self):
         if self.exchange:
@@ -262,12 +293,26 @@ class OpenAILiveSession:
         if delta.strip():
             self.last_activity = time.monotonic()
         if kind == "session.input_transcript.delta":
+            if delta.strip():
+                # A user interruption defeats reliable notice delivery. Keep it
+                # pending for an ordinary idle opportunity after this session.
+                self.job_notice_accepted = None
+                self.job_notice_events.clear()
+                self.manual_transcript = ""
+                self.manual_audio_failed = False
+                if self.job_store is not None:
+                    self.job_store.finish_manual_reads()
             if self.gate.starts_new(event):
                 self._flush_exchange()
             self.gate.append(event)
             if self.exchange and self.exchange[0] == self.gate.serial:
                 self.exchange = (self.exchange[0], self.gate.text, self.exchange[2])
         elif delta:
+            if self.job_store is not None and self.job_store._manual_pending():
+                self.manual_transcript = (self.manual_transcript + delta)[-32768:]
+            if self.job_notice_accepted is not None:
+                notice = self.job_notice_accepted
+                notice["transcript"] = (notice["transcript"] + delta)[-32768:]
             if not self.exchange and self.gate.has_speech():
                 self.exchange = (self.gate.serial, self.gate.text, "")
             if self.exchange and self.exchange[0] == self.gate.serial:
@@ -295,6 +340,9 @@ class OpenAILiveSession:
                     logger.info("GPT-Live tool %s requested in addressed turn", item["name"])
                     response = await run_tool({"id": call_id, "name": item["name"], "args": args}, self.tools)
                     result = response["response"]
+                    if item["name"] == "read_background_job_answer":
+                        self.manual_transcript = ""
+                        self.manual_audio_failed = False
                     logger.info("GPT-Live tool %s returned %s", item["name"], "error" if "error" in result else "result")
             except (ValueError, TypeError, KeyError):
                 result = {"error": "Invalid function arguments"}
@@ -357,6 +405,42 @@ class OpenAILiveSession:
                                     "delegation_id": None, "content": "Current local clock (silent context update): " + json.dumps(value)})
             await asyncio.sleep(10)
 
+    async def _send_job_notices(self, ws):
+        """Use native commentary, retaining a notice until playback is observed."""
+        while not self.closing:
+            now = time.monotonic()
+            # At most one commentary in flight. A timeout defers that occurrence
+            # to the next ordinary idle opportunity, rather than resubmitting.
+            for key, pending in list(self.job_notice_events.items()):
+                if now - pending["started"] >= 20:
+                    self.job_notice_events.pop(key, None)
+            if (self.job_notice_accepted is not None and not self.output_sounding
+                    and now - self.job_notice_accepted["started"] >= 20):
+                self.job_notice_accepted = None
+            if self.job_store is not None and self.config.get("openai_live_job_notices", True) is True:
+                quiet_since = max(self.last_activity, self.last_mic_sound)
+                if (not self.output_sounding and not self.backend_active and not self.tool_tasks
+                        and not self.job_notice_events and self.job_notice_accepted is None
+                        and now - quiet_since >= self.config.get("live_job_notice_quiet_seconds", 2.0)):
+                    notice = self.job_store.next_notice(exclude=self.job_notice_attempted)
+                    if notice:
+                        event_id = uuid.uuid4().hex
+                        self.job_notice_attempted.add(notice["id"])
+                        expected = notice_expected_text(notice, self.config)
+                        if expected:
+                            self.job_notice_events[event_id] = {
+                                "id": notice["id"], "expected": expected, "started": now,
+                                "transcript": "", "audio": False, "audio_failed": False,
+                                "paraphrasable": notice_has_full_answer(notice, self.config),
+                            }
+                            try:
+                                await ws.send_json({"type": "session.commentary.append", "event_id": event_id,
+                                                    "delegation_id": None, "content": notice_content(notice, self.config)})
+                            except Exception:
+                                self.job_notice_events.pop(event_id, None)
+                                logger.warning("Live notice was not confirmed")
+            await asyncio.sleep(0.5)
+
     async def _receive(self, ws):
         async for message in ws:
             if message.type != aiohttp.WSMsgType.TEXT:
@@ -367,6 +451,13 @@ class OpenAILiveSession:
                 await self._play(base64.b64decode(event["delta"], validate=True))
             elif kind in ("session.input_transcript.delta", "session.output_transcript.delta"):
                 self._transcript(kind, event)
+            elif kind == "session.commentary.appended":
+                # The API only acknowledged timeline insertion, not speech.
+                # Retain the occurrence until matching transcript and a successful
+                # local audio drain are observed.
+                notice = self.job_notice_events.pop(event.get("client_event_id"), None)
+                if notice is not None:
+                    self.job_notice_accepted = notice
             elif kind == "session.delegation.created":
                 # Suppress automatic tool filler. The Responses stream
                 # supplies calls; no actions for client-only experimental mode.
@@ -449,6 +540,8 @@ class OpenAILiveSession:
                     idle = asyncio.create_task(self._wait_for_idle(idle_seconds))
                     clock = asyncio.create_task(self._time_updates(ws))
                     tasks = [sending, receiving, stopped, timer, idle, clock]
+                    if self.job_store is not None:
+                        tasks.append(asyncio.create_task(self._send_job_notices(ws)))
                     done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     if idle in done:
                         logger.info("GPT-Live closed after %.0f seconds without speech", idle_seconds)
@@ -492,5 +585,7 @@ class OpenAILiveSession:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             self._flush_exchange()
+            if self.job_store is not None:
+                self.job_store.finish_manual_reads()
             if not audio_closed:
                 await self.audio.close()

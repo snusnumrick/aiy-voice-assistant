@@ -1009,6 +1009,10 @@ class ElevenLabsSpeechRecognition(SpeechRecognitionService):
         )
 
 
+class SonioxIncompleteTranscription(RuntimeError):
+    """The provider did not confirm full-input completion."""
+
+
 class SonioxSpeechRecognition(SpeechRecognitionService):
     """
     Soniox Real-time WebSocket Speech-to-Text implementation.
@@ -1055,6 +1059,8 @@ class SonioxSpeechRecognition(SpeechRecognitionService):
         self.client_reference_id = config.get("soniox_client_reference_id")
         self.response_timeout_sec = config.get("soniox_response_timeout_sec", 15)
         self.send_finalize = bool(config.get("soniox_send_finalize", False))
+        self.ping_timeout_sec = float(config.get("soniox_ping_timeout_sec", 60))
+        self.replay_max_bytes = int(config.get("soniox_replay_max_bytes", 16 * 1024 * 1024))
 
         self.json = json
         self.asyncio = asyncio
@@ -1068,75 +1074,142 @@ class SonioxSpeechRecognition(SpeechRecognitionService):
         context: Optional[str] = None,
     ) -> str:
         logger.debug("Transcribing audio stream (soniox realtime)")
+        self.last_incomplete = False
+        # Capture independently of the websocket sender. A cancelled sender
+        # must not close the microphone/queue generator and lose the tail.
+        live = self.asyncio.Queue()
+        captured = []
+        captured_bytes = 0
+        replay_available = True
+        live_active = True
+        limit = getattr(self, "replay_max_bytes", 16 * 1024 * 1024)
 
+        async def capture():
+            nonlocal captured_bytes, replay_available
+            try:
+                async for chunk in self._async_generator(audio_generator):
+                    if not chunk:
+                        continue
+                    captured_bytes += len(chunk)
+                    if replay_available:
+                        if captured_bytes <= limit:
+                            captured.append(chunk)
+                        else:
+                            captured.clear()
+                            replay_available = False
+                    if live_active:
+                        await live.put(chunk)
+            finally:
+                if live_active:
+                    await live.put(None)
+
+        async def live_source():
+            while True:
+                chunk = await live.get()
+                if chunk is None:
+                    break
+                yield chunk
+
+        async def replay_source():
+            for chunk in captured:
+                yield chunk
+                await self.asyncio.sleep(0)
+
+        producer = self.asyncio.create_task(capture())
         try:
-            return await self._transcribe_stream_async(audio_generator, context)
-        except Exception as e:
-            logger.error(f"Error transcribing audio with Soniox: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return ""
+            try:
+                result = await self._transcribe_stream_async(live_source(), context)
+                await producer
+                return result
+            except Exception as exc:
+                live_active = False
+                # Retain the rest of the recording even after early disconnect.
+                while not live.empty():
+                    live.get_nowait()
+                try:
+                    await producer
+                except Exception as capture_exc:
+                    logger.error("Soniox audio capture incomplete: %s", type(capture_exc).__name__)
+                    self.last_incomplete = True
+                    return ""
+                logger.warning(
+                    "Soniox attempt incomplete (%s); captured %d bytes, replay available=%s",
+                    type(exc).__name__, captured_bytes, replay_available,
+                )
+                if not replay_available or not captured:
+                    self.last_incomplete = True
+                    return ""
+                # One fresh session with the EXACT complete recording. Never
+                # append a fresh transcript to the incomplete previous prefix.
+                try:
+                    result = await self._transcribe_stream_async(replay_source(), context)
+                    logger.info("Soniox full recording replay completed: bytes=%d final_chars=%d",
+                                captured_bytes, len(result))
+                    return result
+                except Exception as retry_exc:
+                    logger.error("Soniox full recording replay failed: %s", type(retry_exc).__name__)
+                    self.last_incomplete = True
+                    return ""
+        finally:
+            await _cancel_task(producer)
+            captured.clear()
 
-    @retry_async()
+    @retry_async(max_retries=2)
     async def _connect_websocket_with_retry(self, uri: str):
-        return await self.websockets.connect(uri)
+        # websockets 13.x legacy connection uses extra_headers. Header auth is
+        # also required by Soniox after 2027-01-15.
+        return await self.websockets.connect(
+            uri, extra_headers={"Authorization": "Bearer " + self.api_key},
+            ping_interval=20, ping_timeout=getattr(self, "ping_timeout_sec", 60),
+        )
 
     async def _transcribe_stream_async(
         self, audio_generator: Iterator[bytes], context: Optional[str]
     ) -> str:
         uri = "wss://stt-rt.soniox.com/transcribe-websocket"
-        logger.debug("Connecting to Soniox WebSocket: %s", uri)
-
         send_done = self.asyncio.Event()
         transcript_parts = []
-        last_partial = ""
-
-        # Transcribes audio stream; handles connection and exceptions
+        websocket = await self._connect_websocket_with_retry(uri)
+        send_task = receive_task = None
         try:
-            websocket = await self._connect_websocket_with_retry(uri)
-            try:
-                config_message = self._build_config_message(context)
-                logger.debug("Sending Soniox config message: %s", config_message)
-                await websocket.send(self.json.dumps(config_message))
-
-                send_task = self.asyncio.create_task(
-                    self._send_audio(websocket, audio_generator, send_done)
-                )
-                receive_task = self.asyncio.create_task(
-                    self._receive_transcripts(
-                        websocket, send_done, transcript_parts, last_partial
-                    )
-                )
-
-                done, _ = await self.asyncio.wait(
-                    {send_task, receive_task},
-                    return_when=self.asyncio.FIRST_COMPLETED,
-                )
-                if receive_task in done:
-                    result = await receive_task
-                    await _cancel_task(send_task)
-                else:
-                    await send_task
-                    result = await receive_task
-                return result.strip() if result else ""
-            finally:
-                await websocket.close()
-
-        except self.ConnectionClosed as e:
-            if getattr(e, "code", None) == 1000:
-                logger.info("Soniox WebSocket closed normally: %s", str(e))
+            config_message = self._build_config_message(context)
+            await websocket.send(self.json.dumps(config_message))
+            send_task = self.asyncio.create_task(
+                self._send_audio(websocket, audio_generator, send_done)
+            )
+            receive_task = self.asyncio.create_task(
+                self._receive_transcripts(websocket, send_done, transcript_parts, "")
+            )
+            done, _ = await self.asyncio.wait(
+                {send_task, receive_task}, return_when=self.asyncio.FIRST_COMPLETED
+            )
+            if send_task in done:
+                await send_task
+            if receive_task in done:
+                result = await receive_task
+                if not send_done.is_set():
+                    raise SonioxIncompleteTranscription("Provider finished before all audio was sent")
             else:
-                logger.error("Soniox WebSocket closed unexpectedly: %s", str(e))
-            return "".join(transcript_parts).strip()
-        except Exception as e:
-            logger.error(f"Error in Soniox async transcription: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return ""
+                result = await receive_task
+            if not send_done.is_set():
+                raise SonioxIncompleteTranscription("Audio send not completed")
+            return result.strip() if result else ""
+        finally:
+            for task in (send_task, receive_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            if send_task is not None or receive_task is not None:
+                await self.asyncio.gather(
+                    *(t for t in (send_task, receive_task) if t is not None),
+                    return_exceptions=True
+                )
+            try:
+                await websocket.close()
+            except Exception:
+                logger.debug("Soniox websocket already closed")
 
     def _build_config_message(self, context: Optional[str]) -> dict:
         message = {
-            "api_key": self.api_key,
             "model": self.model,
             "audio_format": self.audio_format,
         }
@@ -1189,13 +1262,8 @@ class SonioxSpeechRecognition(SpeechRecognitionService):
         send_done.set()
 
     async def _receive_transcripts(
-        self,
-        websocket,
-        send_done,
-        transcript_parts: list[str],
-        last_partial: str,
+        self, websocket, send_done, transcript_parts: list[str], last_partial: str,
     ) -> str:
-        # Receives and processes transcript messages from websocket
         messages_received = 0
         tokens_received = 0
         end_reason = "unknown"
@@ -1206,93 +1274,59 @@ class SonioxSpeechRecognition(SpeechRecognitionService):
                 )
             except self.asyncio.TimeoutError:
                 if send_done.is_set():
-                    logger.info("Soniox WebSocket timed out after send_done was set")
                     end_reason = "timeout_after_audio"
                     break
                 continue
             except self.ConnectionClosed:
-                logger.info("Soniox WebSocket closed")
                 end_reason = "websocket_closed"
                 break
-
             messages_received += 1
-            logger.debug("Received message from Soniox: %s", message)
-
             if not message:
                 continue
-            if isinstance(message, (bytes, bytearray)):
-                try:
-                    message = message.decode("utf-8")
-                except Exception:
-                    logger.warning("Non-UTF8 message from Soniox")
-                    continue
-
             try:
                 response = self.json.loads(message)
-            except Exception:
-                logger.warning("Non-JSON message from Soniox: %s", message)
+            except (ValueError, TypeError, UnicodeError):
+                logger.warning("Non-JSON message from Soniox")
                 continue
-
             if response.get("error_code"):
                 logger.error(
                     "Soniox error %s: %s (type=%s request_id=%s)",
-                    response.get("error_code"),
-                    response.get("error_message"),
-                    response.get("error_type"),
-                    response.get("request_id"),
+                    response.get("error_code"), response.get("error_message"),
+                    response.get("error_type"), response.get("request_id"),
                 )
-                return ""
-
+                end_reason = "server_error"
+                break
+            tokens = response.get("tokens", [])
+            tokens_received += len(tokens)
+            partial_parts = []
+            for token in tokens:
+                text = token.get("text", "")
+                if not text or text in ("<fin>", "<end>"):
+                    continue
+                if token.get("is_final"):
+                    transcript_parts.append(text)
+                else:
+                    partial_parts.append(text)
+            if tokens:
+                last_partial = "".join(partial_parts)
+            # <fin> merely acknowledges manual finalization. It is not a
+            # substitute for the server's terminal finished:true response.
             if response.get("finished"):
-                logger.info("Soniox transcription finished")
                 end_reason = "finished"
                 break
 
-            tokens = response.get("tokens", [])
-            if tokens:
-                tokens_received += len(tokens)
-                partial_parts = []
-                transcription_finished = False
-                for token in tokens:
-                    text = token.get("text", "")
-                    if not text:
-                        continue
-                    if token.get("is_final"):
-                        if text == "<fin>":
-                            logger.debug("Soniox final transcript received")
-                            transcription_finished = True
-                            break
-                        transcript_parts.append(text)
-                    else:
-                        partial_parts.append(text)
-                if partial_parts:
-                    last_partial = "".join(partial_parts)
-                if transcription_finished:
-                    end_reason = "fin_token"
-                    break
-
-        if transcript_parts:
-            transcript = "".join(transcript_parts)
-            logger.info(
-                "Soniox receive complete: reason=%s messages=%d tokens=%d "
-                "final_chars=%d partial_chars=%d",
-                end_reason,
-                messages_received,
-                tokens_received,
-                len(transcript),
-                len(last_partial),
-            )
-            return transcript
-        logger.warning(
-            "No final transcript received from Soniox: reason=%s messages=%d "
-            "tokens=%d partial_chars=%d; returning last partial: %s",
-            end_reason,
-            messages_received,
-            tokens_received,
-            len(last_partial),
-            last_partial,
+        transcript = "".join(transcript_parts)
+        log = logger.info if end_reason == "finished" and transcript else logger.warning
+        log(
+            "Soniox receive complete: reason=%s messages=%d tokens=%d final_chars=%d partial_chars=%d",
+            end_reason, messages_received, tokens_received, len(transcript), len(last_partial),
         )
-        return (last_partial or "").strip()
+        if end_reason != "finished":
+            raise SonioxIncompleteTranscription(end_reason)
+        # On true end-of-stream, only definitive tokens can be dispatched.
+        if last_partial:
+            raise SonioxIncompleteTranscription("Unfinalized tokens after finished response")
+        return transcript
 
     async def _async_generator(self, audio_generator):
         try:
@@ -1386,6 +1420,7 @@ class SpeechTranscriber:
         self.cleaning_task = None
         self.last_clean_date: Optional[datetime.date] = None
         self.timezone: str = get_timezone() if timezone is None else timezone
+        self.idle_job_callback = None
         self.task_manager = BackgroundTaskManager(config, timezone)
         if cleaning:
             self.task_manager.set_cleaning_routine(cleaning)
@@ -1478,6 +1513,7 @@ class SpeechTranscriber:
         """
 
         self.live_requested = False
+        self.last_stt_failed = False
         tap_window = (
             float(self.config.get("gemini_live_tap_seconds", 0.35))
             if self.config.get("gemini_live_enabled", False) is True else 0
@@ -1580,6 +1616,17 @@ class SpeechTranscriber:
                     idle = start_idle()
 
                 await self.check_and_schedule_tasks()
+                if getattr(self, 'idle_job_callback', None):
+                    self.idle_job_callback(
+                        status == RecordingStatus.NOT_STARTED
+                        # Hardware reports UNKNOWN before the first GPIO edge.
+                        # Unpressed/untouched startup is an idle opportunity;
+                        # the playback gate separately rejects any actual press.
+                        and self.button.state != ButtonState.PRESSED
+                    )
+                    # The recorder may yield synchronously: let the independent
+                    # worker and notice synthesis progress between audio chunks.
+                    await asyncio.sleep(0)
 
                 button_state = self.button.state
                 if log_button_states and button_state != last_button_state:
@@ -1934,11 +1981,13 @@ class SpeechTranscriber:
                 async def run_stt():
                     """Run STT in the event loop (async service interface)."""
                     try:
-                        return await self.speech_service.transcribe_stream(
+                        text = await self.speech_service.transcribe_stream(
                             async_stt_generator() if stt_uses_async_queue else stt_generator(),
                             self.config,
                             context=context,
                         )
+                        self.last_stt_failed = bool(getattr(self.speech_service, "last_incomplete", False))
+                        return text
                     except Exception as e:
                         logger.error(f"Error in STT: {str(e)}")
                         return ""

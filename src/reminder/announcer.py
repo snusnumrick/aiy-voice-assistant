@@ -16,6 +16,7 @@ from src.config import Config
 from src.conversation_manager import ConversationManager
 from src.responce_player import ResponsePlayer
 from src.tts_engine import Language, Tone, TTSEngine
+from src.tts_synthesis import synthesize_with_fallback
 
 from .models import ReminderRecord
 
@@ -85,12 +86,7 @@ class ReminderAnnouncer:
 
     def _resolve_language(self, reminder: ReminderRecord) -> Language:
         lang_code = reminder.language or self.config.get("reminders_language", "ru")
-        return {
-            "ru": Language.RUSSIAN,
-            "en": Language.ENGLISH,
-            "de": Language.GERMAN,
-            "pt": Language.PORTUGUESE,
-        }.get(str(lang_code).lower(), Language.RUSSIAN)
+        return self._resolve_language_code(lang_code)
 
     def _resolve_tone(self, reminder: ReminderRecord) -> Tone:
         emotion = reminder.emotion
@@ -158,16 +154,75 @@ class ReminderAnnouncer:
         tts_engine = self.tts_engines.get(lang, self.tts_engines[Language.RUSSIAN])
         try:
             async with aiohttp.ClientSession() as session:
-                ok = await tts_engine.synthesize_async(session, text, audio_file_name, tone, lang)
-                if not ok:
-                    ok = await self.fallback_tts_engine.synthesize_async(
-                        session, text, audio_file_name, tone, lang
-                    )
+                ok = await synthesize_with_fallback(
+                    session, tts_engine, self.fallback_tts_engine, text, audio_file_name, tone, lang
+                )
                 if ok:
                     return audio_file_name
         except Exception as e:
             logger.error(f"Reminder TTS failed: {e}")
         return None
+
+    async def notify_job(self, text: str, can_play) -> bool:
+        """Synthesize first, then re-check idle; don't inject external result into memory."""
+        language = self._resolve_language_code(self.config.get("reminders_language", "ru"))
+        speech_file = await self._synthesize_speech(text, Tone.PLAIN, language)
+        if not speech_file:
+            return False
+        if not can_play():
+            try:
+                os.unlink(speech_file)
+            except OSError:
+                pass
+            return False
+        # No await between idle validation and enqueue.
+        self.response_player.add(({"light": self.default_light}, speech_file, text))
+        return True
+
+    async def notify_reminder_idle(self, reminder: ReminderRecord, can_play) -> bool:
+        """Same idle delivery gate as jobs, with existing reminder bell, light and voice."""
+        speak_text = self._resolve_speak_text(reminder)
+        speech_file = None
+        if speak_text:
+            speech_file = await self._synthesize_speech(
+                speak_text, self._resolve_tone(reminder), self._resolve_language(reminder))
+            if not speech_file:
+                return False
+        if not can_play():
+            if speech_file:
+                try:
+                    os.unlink(speech_file)
+                except OSError:
+                    pass
+            return False
+        light = self._resolve_light(reminder)
+        emo = {"light": light}
+        # No await between the idle check and all enqueue operations.
+        bell = os.path.exists(self.bell_file)
+        if bell:
+            for _ in range(self._resolve_repeat(reminder)):
+                self.response_player.add((emo, self.bell_file, "reminder_bell"))
+            if speech_file:
+                silence = self.silence_file if os.path.exists(self.silence_file) else self._get_silence_file(self.speech_delay_sec)
+                if silence:
+                    self.response_player.add((None, silence, "reminder_silence"))
+        if speech_file:
+            self.response_player.add((emo, speech_file, speak_text))
+        if not bell and not speech_file:
+            return False
+        fact = reminder.fact_text or (f"Это напоминание уже сработало: {reminder.message.strip()}." if reminder.message.strip() else None)
+        if fact:
+            self.conversation_manager.add_ephemeral_fact(fact)
+        return True
+
+    @staticmethod
+    def _resolve_language_code(lang_code) -> Language:
+        return {
+            "ru": Language.RUSSIAN,
+            "en": Language.ENGLISH,
+            "de": Language.GERMAN,
+            "pt": Language.PORTUGUESE,
+        }.get(str(lang_code).lower(), Language.RUSSIAN)
 
     async def notify(self, reminder: ReminderRecord) -> None:
         fact_text = reminder.fact_text

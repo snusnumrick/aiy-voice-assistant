@@ -57,6 +57,13 @@ beyond the AI model's knowledge cutoff date, enhancing the assistant's ability t
 - **Complex Problem Solving**: Ask the assistant to solve complex problems that may require computational assistance.
 - **Automated Tailscale Management**: Automatically manages Tailscale VPN state based on time of day to optimize CPU usage, enabling remote maintenance during quiet hours while ensuring optimal performance during active use.
 
+## Optional Muse text delegation
+
+The same Cubie installation works with or without Muse. It is disabled by
+default; standalone Muse dependencies and owner credentials are never required
+for the normal assistant. On an eligible, dedicated adult-only device, see
+[the Muse integration guide](integrations/muse/README.md) for opt-in setup.
+
 ## Hardware Requirements
 
 - **Google Voice Kit V2**: This project is specifically designed for the Google Voice Kit V2. While this kit has been discontinued by Google, it can still be found on secondary markets like eBay.
@@ -348,7 +355,7 @@ fresh OS image:
     * Inspect collected stats with: `python scripts/show_tool_usage_stats.py`.
 
 12. **Set up environment variables:**
-    Create a `.env` file in the project root (Environment variables will override settings from both config files) 
+    Copy `.env.example` to `.env` on a fresh setup, or add missing entries to an existing private `.env` (environment variables override settings from both config files)
     and  add the following (replace with your actual API keys and sensitive information):
        ```
         OPENAI_API_KEY=your_openai_api_key
@@ -373,7 +380,7 @@ fresh OS image:
         HUME_API_KEY=your_hume_api_key                   # For Hume voice emotion detection (optional)
     ```
     Notes
-    1. Make sure to keep your `.env` file secure and never commit it to version control.
+    1. Make sure to keep your `.env` file secure (mode 0600) and never commit it to version control. For the optional personal Dotmail relay, configure the private sender/recipient only on the trusted owner computer; see [background jobs](docs/background-jobs.md).
     2. Depending on configuration, some of these API keys may be unnecessary.
     3. GOOGLE_API_KEY should support the timezone API.
     4. `web_search_providers` controls the search provider order. Parallel Search is used when `PARALLEL_API_KEY` is set; optional config keys include `parallel_search_mode`, `parallel_search_max_results`, `parallel_search_location`, and `parallel_search_after_date`. The `internet_search` tool accepts `location` for localized search, and still forwards `after_date` if a caller supplies it. Additional query variants are pooled into one markdown evidence set, capped by `web_search_max_query_variants` (default 3). Returned web search markdown is saved by default to `web_search_reports_dir` (`web_search_reports`) and, when cubie-server is reachable, to its shared documents folder for web viewing. Set `web_search_save_reports` or `web_search_save_to_documents` to `false` to disable either behavior. Nightly cleanup removes saved web search reports older than `web_search_reports_retention_days` (default 30). Use `list_web_search_reports` and `get_web_search_report` to reuse saved results later.
@@ -617,9 +624,17 @@ activation tries OpenAI again.
      unchanged to the music generator. User-supplied final lyrics bypass this step.
    - Configure the writer with `lyrics_provider` and `lyrics_model`. Supported providers are
      `gemini`, `openrouter`, `openai`, and `claude`; the default is
-     `gemini` with `gemini-3.1-pro-preview`.
+     `openai` with `gpt-6.3-astra` and `lyrics_reasoning_effort: "high"`.
+   - `lyrics_timeout` is 300 seconds for Astra high. Most requests finish much sooner,
+     but a real song generation completed just after the previous 120-second deadline.
+     `lyrics_max_output_tokens` starts at 16384, twice the successful matched benchmark cap,
+     to leave room for reasoning on longer songs. Each API response records elapsed time,
+     provider token usage and estimated list-price cost using `openai_response_cost_rates`
+     (USD per million tokens; reasoning tokens are included in output). An explicitly
+     truncated response can use the existing bounded token-budget retry.
    - `lyrics_reasoning_level` controls Gemini thinking (`minimal`, `low`, `medium`, or `high`)
-     and defaults to `medium`. Set `lyrics_log_content` to `true` only when full prompts and
+     and defaults to `medium`. Set `lyrics_prompt_mode` to `specialist` or `minimal`
+     (minimal retains output, pronunciation, and audience requirements). Set `lyrics_log_content` to `true` only when full prompts and
      generated lyrics should be written to INFO logs.
    - Examples:
      - "Спой колыбельную про звёздочки" (Sing a lullaby about stars)
@@ -717,7 +732,8 @@ The assistant uses cron to manage Tailscale for optimal performance:
 
 After drafting lyrics, the specialist lyrics model rereads them and checks the audience,
 story, wording, singability, stress marks, `ё` spelling, and ending. It revises and reviews
-again until it approves the result. `lyrics_review_max_passes` defaults to 5; if the model
+again until it approves the result when review is enabled. The shipped Astra configuration sets
+`lyrics_review_max_passes` to 0 (single specialist draft, as benchmarked); if review is enabled and the model
 never approves, the tool returns an error rather than unapproved lyrics. Set it to 0 to
 skip review. Each pass uses the existing retry helper for token-truncated responses.
 Review adds model calls and latency; model approval still requires listening validation
@@ -725,7 +741,28 @@ for sung pronunciation.
 
 ### Music generation providers
 
-Set `music_tool_provider` in `user.json` to `minimax`, `gemini`, or `elevenlabs`.
+Set `music_tool_provider` in `user.json` to `mureka`, `minimax`, `gemini`, or `elevenlabs`.
+
+Mureka 9.5 is the default for new songs and instrumentals. Set `FAL_KEY` securely in
+the device’s existing `.env` (an API-scoped fal key; never commit it). Lyrics and the
+style prompt are sent as separate fields to the
+[fal Mureka 9.5 song endpoint](https://fal.ai/models/mureka/v9.5/generate/song/api);
+instrumentals use the [dedicated instrumental endpoint](https://fal.ai/models/mureka/v9.5/generate/instrumental/api).
+Both are estimated at $0.15 per track when supplying lyrics for songs, with one
+output in MP3 format. The provider bills the actual usage. The style prompt is limited
+to 1024 characters and lyrics to 5000; stress capitalization is preserved. The
+optional `mureka_music_duration` controls the song length (integer 120–300 seconds,
+default 195 in shared config); the instrumental endpoint chooses its own length.
+Optional `mureka_music_gender` selects male or female vocals; leave it unset to use
+the style prompt. `mureka_music_timeout` controls queue polling (seconds, default 600).
+The standard local music library, metadata, playback, and audio-driven lights are
+unchanged. If the fal key is missing or blank at startup, ElevenLabs is selected
+immediately without initializing Mureka. If fal explicitly refuses the submission
+for authorization, credit or rate limits, ElevenLabs is used instead. An ambiguous or
+already accepted fal submission is never automatically resubmitted or sent to a
+second provider to avoid duplicate charges. Queue job ID, elapsed time and estimated
+price are logged. Set `music_tool_provider` to `elevenlabs` to use it directly.
+
 For ElevenLabs, set `ELEVENLABS_API_KEY` in `.env` (the same key used for ElevenLabs TTS).
 Optional settings in `user.json`:
 
@@ -770,7 +807,8 @@ assistant requests an updated plan on next playback if model design is enabled a
 Server playback can reuse these plans.
 
 `music_lights_llm_provider` and `music_lights_llm_model` default to `lyrics_provider` and
-`lyrics_model`, using the same credentials. `music_lights_llm_timeout` defaults to 30 seconds.
+`lyrics_model` if omitted. The shipped configuration explicitly retains Gemini 3.1 Pro for
+lighting design. `music_lights_llm_timeout` defaults to 30 seconds.
 Set `music_lights_llm_enabled` to `false` to stop new model requests; saved artistic plans
 remain usable. Missing configuration, timeout, or invalid model output falls back to
 the automatic audio-based timeline. Decoding and local audio analysis run in a worker thread

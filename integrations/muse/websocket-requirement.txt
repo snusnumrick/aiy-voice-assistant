@@ -1,0 +1,4 @@
+# Portable wheel verified for Python 3.9 / ARMv6; never install into Cubie itself.
+websockets==15.0.1 --hash=sha256:f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f
+# Current Mozilla trust bundle; pure data, kept inside this experiment.
+certifi==2026.11.20 --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f

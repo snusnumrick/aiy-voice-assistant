@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from sys import byteorder
 
+try:
+    import audioop
+except ImportError:  # Python 3.13+: retain portable reference implementation.
+    audioop = None
+
 logger = logging.getLogger(__name__)
 
 TRACK_VERSION = 3
@@ -128,6 +133,20 @@ def _samples(data: bytes, width: int):
     raise ValueError(f"Unsupported PCM sample width: {width}")
 
 
+def _pcm_rms(data: bytes, width: int) -> float:
+    """Use native RMS with fractional precision by upscaling shorter PCM samples."""
+    if audioop is not None and width in (1, 2, 3, 4):
+        if width == 1:
+            data = audioop.bias(data, 1, -128)
+        elif byteorder != "little":
+            data = audioop.byteswap(data, width)
+        if width < 4:
+            data = audioop.lin2lin(data, width, 4)
+        return audioop.rms(data, 4) / (1 << ((4 - width) * 8))
+    samples = _samples(data, width)
+    return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+
+
 def analyze_music_audio(wav_path: Path) -> MusicAudioAnalysis:
     """Measure audio and rhythm independently of the model's artistic plan."""
     levels = []
@@ -140,9 +159,8 @@ def analyze_music_audio(wav_path: Path) -> MusicAudioAnalysis:
             data = audio.readframes(block_frames)
             if not data:
                 break
-            samples = _samples(data, width)
             # Measure every channel separately so opposite-phase stereo stays audible.
-            rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+            rms = _pcm_rms(data, width)
             levels.append(rms / full_scale)
 
     step = block_frames / rate

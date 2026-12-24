@@ -29,6 +29,7 @@ from src.emotion_engine import NoOpEmotionEngine, create_emotion_engine
 from src.image_tool import create_image_tool
 from src.lyrics_tool import LyricsTool
 from src.music_tool import create_music_tool
+from src.muse_tool import create_muse_tools
 from src.reminder import ReminderAnnouncer, ReminderTool
 from src.responce_player import ResponsePlayer
 from src.speaker_engine import NoOpSpeakerEngine, create_speaker_engine
@@ -149,6 +150,11 @@ def main():
         lyrics_tool = LyricsTool(config)
         reminder_tool = ReminderTool(config, timezone)
 
+        from src.dotmail_jobs import (
+            AsyncJobTools, classify_muse, classify_music, classify_text, create_async_jobs,
+        )
+
+        async_jobs = create_async_jobs(config)
         tools = [
             send_email_tool.tool_definition(),
             stress_tool.tool_definition(),
@@ -161,6 +167,15 @@ def main():
         ] + wizard_tool.tool_definitions()
         if not use_builtin_search:
             tools.extend(search_tool.tool_definitions())
+        muse_tools = create_muse_tools(config)
+        tools.extend(muse_tools)
+        if async_jobs is not None:
+            background_tools = AsyncJobTools(async_jobs)
+            tools.extend(background_tools.definitions())
+            wizard_definition = next(t for t in tools if t.name == "wise_wizard")
+            background_tools.install(tools, wizard_definition, classify_text)
+            for muse_definition in muse_tools:
+                background_tools.install(tools, muse_definition, classify_muse)
 
         # Initial LED feedback
         leds.update(Leds.rgb_on(Color.WHITE))
@@ -170,7 +185,32 @@ def main():
         response_player = ResponsePlayer([], leds, timezone)
 
         music_tool = create_music_tool(config=config, response_player=response_player)
-        tools.extend(music_tool.tool_definitions())
+        music_definitions = music_tool.tool_definitions()
+        tools.extend(music_definitions)
+        if async_jobs is not None:
+            music_definition = next(t for t in music_definitions if t.name == "generate_music")
+            lyric_definition = next(t for t in tools if t.name == "generate_lyrics")
+            # Explicitly supersede the old two-tool routing rule when the
+            # combined workflow is available; standalone requests still work.
+            for definition in (lyric_definition, music_definition):
+                definition.description += (
+                    " For a new full vocal song without final lyrics, use submit_song_job instead."
+                )
+                definition.rule_instructions["english"] += (
+                    " Exception: if submit_song_job is available, use it alone for an entire new "
+                    "vocal song without supplied final lyrics, not the individual tools."
+                )
+                definition.rule_instructions["russian"] += (
+                    " Исключение: если доступен submit_song_job, для новой песни без готового текста "
+                    "используй только его, а не два отдельных инструмента."
+                )
+            background_tools.install(
+                tools, music_definition, classify_music, music_tool.generate_music_background_async,
+            )
+            background_tools.install(tools, lyric_definition, classify_text)
+            tools.append(background_tools.wrap_song(
+                lyric_definition, music_definition, music_tool.generate_music_background_async,
+            ))
 
         # Initialize components
         elevenlabs_engine = None
@@ -248,6 +288,9 @@ def main():
                 emotion_engine=emotion_engine,
                 speaker_engine=speaker_engine,
                 reminder_notifier=reminder_announcer.notify,
+                async_jobs=async_jobs,
+                job_notifier=reminder_announcer.notify_job,
+                reminder_idle_notifier=reminder_announcer.notify_reminder_idle,
             )
         )
 

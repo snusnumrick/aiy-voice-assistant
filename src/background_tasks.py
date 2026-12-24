@@ -37,6 +37,7 @@ class BackgroundTaskManager:
             hour=self.config.get("cleaning_time_stop_hour", 4)
         )
         self.reminder_notifier: Optional[Callable[[ReminderRecord], Awaitable[None]]] = None
+        self.reminder_queue = None
         self.reminders_enabled = self.config.get("reminders_enabled", True)
         self.reminder_check_interval_sec = self.config.get(
             "reminders_check_interval_sec", 60
@@ -54,6 +55,9 @@ class BackgroundTaskManager:
     ) -> None:
         """Set the reminder notification callback."""
         self.reminder_notifier = notifier
+
+    def set_reminder_queue(self, enqueue):
+        self.reminder_queue = enqueue
 
     async def check_and_run_tasks(self) -> None:
         """Check and run scheduled tasks if needed."""
@@ -80,7 +84,7 @@ class BackgroundTaskManager:
             self.last_clean_date = now.date()
 
         # Check reminders (rate-limited)
-        if self.reminders_enabled and self.reminder_notifier:
+        if self.reminders_enabled and (self.reminder_notifier or self.reminder_queue):
             now_ts = now.timestamp()
             if (
                 self.last_reminder_check_ts is None
@@ -88,7 +92,9 @@ class BackgroundTaskManager:
             ):
                 self.last_reminder_check_ts = now_ts
                 self.reminder_manager.timezone = tz
-                due = self.reminder_manager.check_due(now)
+                due = self.reminder_manager.check_due(now, on_due=self.reminder_queue)
+                if self.reminder_queue is not None:
+                    return
                 for reminder in due:
                     try:
                         await self.reminder_notifier(reminder)
